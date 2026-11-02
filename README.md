@@ -29,14 +29,16 @@ causes, both fixed here:
 
 ## What it does differently
 
-**1. Turn-start digest.** At the start of every turn that has open tasks, one hidden line is added to the
-conversation:
+**1. Turn-start digest.** At the start of every user turn, one hidden line is added to the conversation. With open
+tasks it reports the state; with nothing open it repeats the create-criterion where the decision is actually made:
 
 ```
 [todo] 2 open (1 pending, 1 in_progress), 0/2 done · in progress: #2 writing tests
+[todo] no open tasks — if this request needs 8+ tool calls, 3+ files, or 2+ deliverables, create a list before the first edit.
 ```
 
-It is stored with `display: false`, so it never clutters the transcript, and it costs nothing on a clean session.
+It is stored with `display: false`, so it never clutters the transcript. Runs started by a custom message (rather than
+a user prompt) get no digest.
 
 **2. Wrap-up interception.** When the model is about to settle with tasks still open, the extension appends a
 hidden marker entry and asks for one more model request. A `context` hook swaps that marker for the live list on
@@ -95,11 +97,39 @@ never writes this file.
   snapshot on the active branch wins on resume. A corrupted snapshot is skipped rather than replacing a valid
   older one.
 
+## Overlay ordering
+
+pi 1.5 renders same-placement widgets in insertion order, and `setWidget` deletes-then-inserts, so **the extension
+that updates last ends up at the bottom**. To stay above other above-editor widgets (the English companion, for
+example), the overlay registers its widget **once** per session and repaints through `tui.requestRender()` instead of
+re-registering.
+
+Two consequences:
+
+- The overlay keeps its position for the whole session. On `/resume`, fork or `/reload`, pi runs
+  `clearExtensionWidgets()`, so the widget is registered again when the session context changes.
+- pi always inserts one spacer line for a registered widget, so the overlay reserves one blank line **even when the
+  list is empty**. That is the price of a stable position.
+
+## Bench
+
+```sh
+npm run bench                       # full prompt suite, real `pi -p` runs
+npm run bench -- --only three --repeat 3
+npm run bench -- --strict           # non-zero exit on a missed expectation
+```
+
+Five fixtures under `/tmp/pi-better-todo-bench` cover five shapes: one command, single lookup, diagnose-and-fix, three
+deliverables, and edge-case repair. The script reports tool calls, todo actions, digest count, settle interceptions,
+and the final task states. It needs a working provider and spends tokens, so it is not part of `npm test`.
+
 ## Limits
 
 - No plan-mode integration: todos are created by the model, not seeded from an approved plan.
 - No custom tool renderers — the tool result is plain text and the overlay carries the visual state.
 - No i18n; UI strings are English.
+- Prompt guidance has a ceiling: a task the model judges trivial gets no list, even when it touches three files. In the
+  bench, the three-deliverable prompt triggers in roughly half its runs.
 
 ## Development
 

@@ -1,67 +1,87 @@
 /**
  * Above-editor overlay. Purely a view: it renders whatever state it is given and
- * never mutates tasks. Rows are pre-coloured strings handed to `ctx.ui.setWidget`,
- * which is the simplest form of the widget contract.
+ * never mutates tasks.
+ *
+ * Registered **once** per session as a component, then refreshed with
+ * `tui.requestRender()`. That is deliberate: pi 1.5 renders same-placement widgets
+ * in insertion order, and `setWidget` deletes-then-inserts, so every re-set moves
+ * the widget to the bottom. Re-setting on each change would flip the overlay below
+ * any other above-editor widget that updates later (the English companion, for
+ * instance). Registering once keeps our position — the first one registered stays
+ * on top.
+ *
+ * Trade-off, accepted: pi always adds one spacer line for a registered widget, so
+ * the overlay reserves one blank line even when the list is empty.
  */
 
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { counts, visibleTasks } from "./state.ts";
+import { counts, emptyState, visibleTasks } from "./state.ts";
 import { glyphFor } from "./format.ts";
 import { WIDGET_KEY, type Task, type TaskState } from "./types.ts";
 
 type UICtx = Pick<ExtensionUIContext, "setWidget" | "theme">;
+type TuiLike = { requestRender(force?: boolean): void };
 
 export class TodoOverlay {
 	private uiCtx: UICtx | undefined;
+	private tui: TuiLike | undefined;
+	private fallbackTheme: UICtx["theme"] | undefined;
+	private state: TaskState = emptyState();
 	private registered = false;
-	private lastLines: string[] = [];
 	private maxWidgetLines: number;
 
 	constructor(maxWidgetLines = 12) {
 		this.maxWidgetLines = maxWidgetLines;
 	}
 
-	setUICtx(ctx: UICtx): void {
-		// Identity-compare so repeated session_start handlers stay idempotent; a new
-		// ctx (after /reload) invalidates the binding so update() re-registers.
-		if (ctx !== this.uiCtx) {
-			this.uiCtx = ctx;
-			this.registered = false;
-		}
+	/**
+	 * Bind the UI and register the widget. A repeat call with the same context is a
+	 * no-op; a new context means pi replaced the session, which also ran
+	 * `clearExtensionWidgets()`, so the widget must be registered again.
+	 */
+	register(ctx: UICtx): void {
+		const sessionReplaced = ctx !== this.uiCtx;
+		this.uiCtx = ctx;
+		if (this.registered && !sessionReplaced) return;
+		this.registered = false;
+		ctx.setWidget(
+			WIDGET_KEY,
+			(tui, theme) => {
+				this.tui = tui;
+				this.fallbackTheme = theme;
+				return {
+					render: (width: number) => this.render(width),
+					// Nothing is cached between frames: render() reads the live theme.
+					invalidate: () => {},
+				};
+			},
+			{ placement: "aboveEditor" },
+		);
+		this.registered = true;
+	}
+
+	/** Store the newest state and repaint. Never re-registers, so the position holds. */
+	update(state: TaskState): void {
+		this.state = state;
+		this.tui?.requestRender();
 	}
 
 	isRegistered(): boolean {
 		return this.registered;
 	}
 
-	update(state: TaskState): void {
-		if (!this.uiCtx) return;
-		const lines = this.buildLines(state);
-		if (lines.length === 0) {
-			this.clear();
-			return;
-		}
-		if (this.registered && sameLines(lines, this.lastLines)) return;
-		this.uiCtx.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
-		this.registered = true;
-		this.lastLines = lines;
-	}
-
-	clear(): void {
-		if (!this.registered || !this.uiCtx) {
-			this.lastLines = [];
-			return;
-		}
-		this.uiCtx.setWidget(WIDGET_KEY, undefined);
+	dispose(): void {
+		if (this.registered) this.uiCtx?.setWidget(WIDGET_KEY, undefined);
 		this.registered = false;
-		this.lastLines = [];
+		this.tui = undefined;
+		this.uiCtx = undefined;
 	}
 
-	private buildLines(state: TaskState): string[] {
-		const visible = visibleTasks(state);
+	private render(_width: number): string[] {
+		const visible = visibleTasks(this.state);
 		if (visible.length === 0) return [];
-		const theme = this.uiCtx?.theme;
-		const c = counts(state);
+		const theme = this.uiCtx?.theme ?? this.fallbackTheme;
+		const c = counts(this.state);
 
 		const headingParts = [`Todos ${c.completed}/${c.total}`];
 		if (c.in_progress > 0) headingParts.push(`${c.in_progress} in progress`);
@@ -94,12 +114,4 @@ export class TodoOverlay {
 		if (task.status === "completed") return theme.fg("success", text);
 		return theme.fg("muted", text);
 	}
-}
-
-function sameLines(a: readonly string[], b: readonly string[]): boolean {
-	if (a.length !== b.length) return false;
-	for (let index = 0; index < a.length; index += 1) {
-		if (a[index] !== b[index]) return false;
-	}
-	return true;
 }

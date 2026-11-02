@@ -18,7 +18,7 @@ import type {
 	SessionBoundaryDraft,
 } from "@earendil-works/pi-coding-agent";
 import { loadConfig } from "./config.ts";
-import { formatStateLine } from "./format.ts";
+import { EMPTY_LIST_NUDGE, formatStateLine } from "./format.ts";
 import { TodoOverlay } from "./overlay.ts";
 import {
 	expandReminderMarker,
@@ -90,7 +90,9 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
 		const id = replay(ctx);
 		if (!ctx.hasUI) return;
-		overlay.setUICtx(ctx.ui);
+		// Register once: re-setting the widget would move it below any other
+		// above-editor widget that updates later (pi renders in insertion order).
+		overlay.register(ctx.ui);
 		refresh(id);
 	});
 
@@ -106,7 +108,7 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		sessions.delete(sessionId(ctx));
-		if (ctx.hasUI) overlay.clear();
+		if (ctx.hasUI) overlay.dispose();
 	});
 
 	pi.on("tool_execution_end", async (event, ctx) => {
@@ -115,13 +117,16 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 	});
 
 	// ── Injection 1: turn-start digest ──────────────────────────────────────
-	pi.on("before_agent_start", async (_event, ctx) => {
-		const line = formatStateLine(get(sessionId(ctx)));
-		if (!line) return undefined;
+	// The empty-list variant repeats the create-criterion at the tail of the
+	// context, where the decision to start editing is actually made: one measured
+	// probe task never considered the `todo` tool with the rules block alone.
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (event.messageType !== "user") return undefined;
+		const content = formatStateLine(get(sessionId(ctx))) ?? EMPTY_LIST_NUDGE;
 		return {
 			message: {
 				customType: STATE_LINE_MESSAGE_TYPE,
-				content: line,
+				content,
 				display: false,
 			},
 		};

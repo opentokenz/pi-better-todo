@@ -4,11 +4,17 @@
 
 - `npm test`：`node --test tests/*.test.ts`，TypeScript 由 Node 原生类型擦除执行，不需要编译。
 - `npm run typecheck`：`tsc --noEmit`。
+- `npm run bench`：跑真实 `pi -p` 的规划基准（`bench/planning.mjs`）。需要可用 provider，不在测试门禁里。
 - 类型检查依赖 Pi 宿主包。`node_modules/@earendil-works/*`、`node_modules/typebox` 是指向
   `~/.pi/agent/install/releases/<version>/node_modules/` 的软链；不要让宿主包进入 `dependencies`。
 - `tests/schema.test.ts` 用 pi 自己的 `@earendil-works/pi-schema` 校验参数 schema；该包缺失时测试跳过而不是失败。
 
 ## 不变量
+
+- **浮层只注册一次。** pi 1.5 按插入顺序渲染同一 placement 的 widget，`setWidget` 先删后插，重复注册会把浮层
+  挤到别的 above-editor widget 下面。更新一律走 `tui.requestRender()`。
+- 会话上下文变更（`/resume`、fork、`/reload`）时 pi 会 `clearExtensionWidgets()`，此时必须重新注册。
+- 浮层为空时返回空行数组，但保持注册：代价是 pi 固定加的 1 行空白，换来位置稳定。
 
 - **两种注入，别的都不要加。** 回合开始注入一行摘要（`before_agent_start`），收工前拦截一次
   （`agent_before_settle` + `context`）。不允许每轮轮询式注入，也不允许改系统提示词。

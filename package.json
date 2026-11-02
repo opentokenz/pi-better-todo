@@ -29,7 +29,8 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "bench": "node bench/planning.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

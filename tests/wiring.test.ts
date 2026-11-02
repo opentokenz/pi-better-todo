@@ -10,6 +10,7 @@ import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import piBetterTodo, { STATE_LINE_MESSAGE_TYPE } from "../src/index.ts";
+import { EMPTY_LIST_NUDGE } from "../src/format.ts";
 import { REMINDER_MARKER, REMINDER_MESSAGE_TYPE, STATE_ENTRY_TYPE } from "../src/types.ts";
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
@@ -133,7 +134,7 @@ test("full turn: create persists a snapshot, turn start injects, settle intercep
 	assert.equal((snapshots[0]?.data as { tasks: unknown[] }).tasks.length, 2);
 
 	// 2. Turn start injects the digest because two tasks are open.
-	const start = (await host.emit("before_agent_start", { type: "before_agent_start" }, ctx)) as {
+	const start = (await host.emit("before_agent_start", { type: "before_agent_start", messageType: "user" }, ctx)) as {
 		message?: { customType: string; content: string };
 	};
 	assert.equal(start?.message?.customType, STATE_LINE_MESSAGE_TYPE);
@@ -190,13 +191,19 @@ test("full turn: create persists a snapshot, turn start injects, settle intercep
 	assert.equal(second, undefined);
 });
 
-test("a clean session gets no digest and no interception", async () => {
+test("a clean session still gets the create-criterion nudge, but no interception", async () => {
 	const host = fakeHost();
 	piBetterTodo(host.pi);
 	const ctx = fakeCtx("session-2");
 
 	await host.emit("session_start", { type: "session_start" }, ctx);
-	assert.equal(await host.emit("before_agent_start", { type: "before_agent_start" }, ctx), undefined);
+	const start = (await host.emit(
+		"before_agent_start",
+		{ type: "before_agent_start", messageType: "user" },
+		ctx,
+	) ) as { message?: { customType: string; content: string } };
+	assert.equal(start?.message?.customType, STATE_LINE_MESSAGE_TYPE);
+	assert.equal(start?.message?.content, EMPTY_LIST_NUDGE);
 
 	const settle = await host.emit(
 		"agent_before_settle",
@@ -210,6 +217,20 @@ test("a clean session gets no digest and no interception", async () => {
 		ctx,
 	);
 	assert.equal(settle, undefined);
+});
+
+test("runs started by a custom message get no digest", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("session-5");
+	await host.emit("session_start", { type: "session_start" }, ctx);
+
+	const start = await host.emit(
+		"before_agent_start",
+		{ type: "before_agent_start", messageType: "custom" },
+		ctx,
+	);
+	assert.equal(start, undefined);
 });
 
 test("state is replayed from the branch on a resumed session", async () => {
@@ -233,7 +254,7 @@ test("state is replayed from the branch on a resumed session", async () => {
 	const ctx = fakeCtx("session-3", branch);
 	await host.emit("session_start", { type: "session_start" }, ctx);
 
-	const start = (await host.emit("before_agent_start", { type: "before_agent_start" }, ctx)) as {
+	const start = (await host.emit("before_agent_start", { type: "before_agent_start", messageType: "user" }, ctx)) as {
 		message?: { content: string };
 	};
 	assert.match(start?.message?.content ?? "", /resumed work/);

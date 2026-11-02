@@ -75,7 +75,7 @@ export function formatMutationResult(
 
 /**
  * One-line digest for the turn-start injection. Returns `undefined` when there is
- * nothing open, so a clean session gets no extra tokens.
+ * nothing open; the caller then falls back to `EMPTY_LIST_NUDGE`.
  */
 export function formatStateLine(state: TaskState): string | undefined {
 	const open = openTasks(state);
@@ -87,6 +87,15 @@ export function formatStateLine(state: TaskState): string | undefined {
 		: " · none in progress";
 	return `[todo] ${open.length} open (${c.pending} pending, ${c.in_progress} in_progress), ${c.completed}/${c.total} done${activePart}`;
 }
+
+/**
+ * Injected when nothing is open. The create-criterion is repeated here on purpose:
+ * the rules block is long, and this line lands at the tail of the context right
+ * before the model decides whether to start editing. Measured need: one of four
+ * multi-step probe tasks never considered the `todo` tool at all.
+ */
+export const EMPTY_LIST_NUDGE =
+	"[todo] no open tasks — if this request needs 8+ tool calls, 3+ files, or 2+ deliverables, create a list before the first edit.";
 
 /**
  * The wrap-up reminder. Short, imperative, and it names the ids so the model does
