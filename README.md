@@ -72,6 +72,21 @@ Measured on a probe that creates three tasks and is then told never to update th
 with `Blocked: 3 tasks are pending and none is in progress`, the model marked one `in_progress`, and the run
 finished with all three closed.
 
+**5. A list that stays bounded.** Completed tasks are kept only while the list is unfinished — that is what makes
+"how much of this request is done" readable. The moment the whole list is finished, the next starting point drops
+it:
+
+| Trigger | Effect |
+|---|---|
+| A new user prompt with nothing open | the finished list is cleared and a snapshot is written |
+| `create` while nothing is open | the finished rows are dropped, new ids continue from `nextId` |
+| `delete` / `update status: deleted` / `clear` | the row is removed, never tombstoned |
+| `/todo-clear` | always clears, open tasks included — the user's escape hatch |
+
+The list therefore never accumulates across requests: a session that runs 6 requests with 3 tasks each ends with 3
+rows, not 18. Reason for the "nothing open" condition: a partially finished list must survive, or a request that
+spans several prompts would lose its history mid-flight.
+
 ## Install
 
 ```sh
@@ -82,7 +97,8 @@ pi install git:github.com/opentokenz/pi-better-todo
 The extension registers the tool name `todo`, so it **replaces** `@juicesharp/rpiv-todo` / `@nredd/pi-todo`.
 Remove the other one: two tools with the same name collide.
 
-Restart the session afterwards. `/todos` prints the current list.
+Restart the session afterwards. `/todos` prints the current list, `/todo-clear` drops it whether or not tasks are
+still open.
 
 ## Configuration
 
@@ -101,17 +117,23 @@ never writes this file.
 
 ## Task model
 
-- Status: `pending` → `in_progress` → `completed`, plus `deleted` as a tombstone.
+- Status: `pending` → `in_progress` → `completed`, plus `deleted`, which removes the row instead of keeping a
+  tombstone.
 - **Exactly one task is `in_progress`.** Starting a new one demotes the previous one to `pending`, so the overlay
   and the model can never disagree about what is being worked on.
 - `blockedBy` dependencies are validated: unknown ids, deleted ids, self-blocks and cycles are rejected before
   anything is written. `addBlockedBy` / `removeBlockedBy` merge additively.
-- `delete` tombstones the task and drops its id from every `blockedBy`.
+- `delete` and `update status: deleted` remove the row and drop its id from every `blockedBy`. Ids are never
+  reused, so an old id in the transcript can only ever fail as unknown.
 - Every state change appends a full snapshot as a `pi-better-todo-state` session entry; the newest well-formed
   snapshot on the active branch wins on resume. A corrupted snapshot is skipped rather than replacing a valid
-  older one.
+  older one, and tombstones written by older versions are filtered out on replay.
 
 ## Overlay ordering
+
+The panel shows **every visible row**, completed ones included, so a half-finished list still shows what is already
+done. Rows sort `in_progress → pending → completed` (by id inside a status), and the `maxWidgetLines` budget trims from
+the tail: finished rows give way before live ones, and the remainder is reported as `… N more`.
 
 pi 1.5 renders same-placement widgets in insertion order, and `setWidget` deletes-then-inserts, so **the extension
 that updates last ends up at the bottom**. To stay above other above-editor widgets (the English companion, for
@@ -123,7 +145,7 @@ Two consequences:
 - The overlay keeps its position for the whole session. On `/resume`, fork or `/reload`, pi runs
   `clearExtensionWidgets()`, so the widget is registered again when the session context changes.
 - pi always inserts one spacer line for a registered widget, so the overlay reserves one blank line **even when the
-  list is empty**. That is the price of a stable position.
+  list is empty**. That is the price of a stable position, and it is also what a cleared list looks like.
 
 ## Bench
 
@@ -145,6 +167,8 @@ and the final task states. It needs a working provider and spends tokens, so it 
   than 5 calls without an update. It cannot force a status change per file — a model that marks one task
   `in_progress` may still do three edits before closing it.
 - No plan-mode integration: todos are created by the model, not seeded from an approved plan.
+- No cross-request history in the UI: once a list is finished and the next request starts, its rows are gone. The
+  snapshots stay in the session file, but `/todos` only ever shows the list that is still running.
 - No custom tool renderers — the tool result is plain text and the overlay carries the visual state.
 - No i18n; UI strings are English.
 

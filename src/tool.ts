@@ -20,8 +20,11 @@ export interface TodoStore {
 
 export const TODOS_COMMAND = "todos";
 
+/** User-facing escape hatch: clears the list without looking at task status. */
+export const CLEAR_COMMAND = "todo-clear";
+
 const DESCRIPTION =
-	"Manage a task list for tracking multi-step progress. Actions: create (one task, or several independent tasks via tasks[]), update (status, fields, dependencies), list (all tasks, optional status filter), get (one task), delete (tombstone), clear (reset). Status: pending → in_progress → completed, plus a deleted tombstone.";
+	"Manage a task list for tracking multi-step progress. Actions: create (one task, or several independent tasks via tasks[]), update (status, fields, dependencies), list (all tasks, optional status filter), get (one task), delete (remove one task), clear (drop the whole list). Status: pending → in_progress → completed, plus deleted (the row is removed). Creating a task while nothing is open starts a new list, so the previous finished rows are dropped.";
 
 export const PROMPT_GUIDELINES: string[] = [
 	"Create a `todo` list BEFORE your first bash, read or edit call whenever the request will likely need 8 or more tool calls, touches 3 or more files, or has 2 or more deliverables. Judge by expected tool calls, not by how short the request sounds: a one-line 'fix the theme' often needs dozens of calls.",

@@ -19,6 +19,7 @@ interface FakeHost {
 	pi: ExtensionAPI;
 	tools: any[];
 	commands: string[];
+	commandHandler(name: string): Handler;
 	entries: { type: string; customType: string; data: unknown }[];
 	emit(event: string, payload: unknown, ctx: unknown): Promise<unknown>;
 	hasHandler(event: string): boolean;
@@ -27,12 +28,16 @@ interface FakeHost {
 function fakeHost(): FakeHost {
 	const tools: any[] = [];
 	const commands: string[] = [];
+	const commandHandlers = new Map<string, Handler>();
 	const entries: { type: string; customType: string; data: unknown }[] = [];
 	const handlers = new Map<string, Handler[]>();
 
 	const pi = {
 		registerTool: (tool: unknown) => tools.push(tool),
-		registerCommand: (name: string) => commands.push(name),
+		registerCommand: (name: string, options: { handler: Handler }) => {
+			commands.push(name);
+			commandHandlers.set(name, options.handler);
+		},
 		on: (event: string, handler: Handler) => {
 			const list = handlers.get(event) ?? [];
 			list.push(handler);
@@ -49,6 +54,11 @@ function fakeHost(): FakeHost {
 		commands,
 		entries,
 		hasHandler: (event) => handlers.has(event),
+		commandHandler(name) {
+			const handler = commandHandlers.get(name);
+			if (!handler) throw new Error(`command not registered: ${name}`);
+			return handler;
+		},
 		async emit(event, payload, ctx) {
 			let result: unknown;
 			for (const handler of handlers.get(event) ?? []) {
@@ -78,7 +88,7 @@ test("registers one tool, one command, and every hook the design needs", () => {
 	const tool = host.tools[0];
 	assert.equal(tool.name, "todo");
 	assert.equal(tool.label, "Todo");
-	assert.deepEqual(host.commands, ["todos"]);
+	assert.deepEqual(host.commands, ["todos", "todo-clear"]);
 	for (const event of [
 		"session_start",
 		"session_compact",
@@ -219,6 +229,54 @@ test("a clean session still gets the create-criterion nudge, but no interception
 	assert.equal(settle, undefined);
 });
 
+test("a new request drops the finished list, and clearing it is idempotent", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("session-8");
+	await host.emit("session_start", { type: "session_start" }, ctx);
+	const tool = host.tools[0];
+	const run = (params: Record<string, unknown>) =>
+		tool.execute("c", params, undefined, undefined, ctx);
+
+	await run({ action: "create", tasks: [{ subject: "a" }, { subject: "b" }] });
+	await run({ action: "update", id: 1, status: "completed" });
+	await run({ action: "update", id: 2, status: "completed" });
+
+	const snapshots = () => host.entries.filter((entry) => entry.customType === STATE_ENTRY_TYPE);
+	const written = snapshots().length;
+	assert.equal(written, 3);
+
+	// The next prompt starts a new request: the finished list is not carried over.
+	const start = (await host.emit("before_agent_start", { type: "before_agent_start", messageType: "user" }, ctx)) as {
+		message?: { content: string };
+	};
+	assert.equal(start?.message?.content, EMPTY_LIST_NUDGE);
+	assert.equal(snapshots().length, written + 1);
+	assert.deepEqual((snapshots().at(-1)?.data as { tasks: unknown[] }).tasks, []);
+
+	// Already empty: another prompt must not write anything.
+	await host.emit("before_agent_start", { type: "before_agent_start", messageType: "user" }, ctx);
+	assert.equal(snapshots().length, written + 1);
+});
+
+test("a new request keeps a list that is not finished yet", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("session-9");
+	await host.emit("session_start", { type: "session_start" }, ctx);
+	const tool = host.tools[0];
+
+	await tool.execute("c1", { action: "create", tasks: [{ subject: "a" }, { subject: "b" }] }, undefined, undefined, ctx);
+	await tool.execute("c2", { action: "update", id: 1, status: "completed" }, undefined, undefined, ctx);
+	const before = host.entries.filter((entry) => entry.customType === STATE_ENTRY_TYPE).length;
+
+	const start = (await host.emit("before_agent_start", { type: "before_agent_start", messageType: "user" }, ctx)) as {
+		message?: { content: string };
+	};
+	assert.match(start?.message?.content ?? "", /1 open/);
+	assert.equal(host.entries.filter((entry) => entry.customType === STATE_ENTRY_TYPE).length, before);
+});
+
 test("runs started by a custom message get no digest", async () => {
 	const host = fakeHost();
 	piBetterTodo(host.pi);
@@ -231,6 +289,34 @@ test("runs started by a custom message get no digest", async () => {
 		ctx,
 	);
 	assert.equal(start, undefined);
+});
+
+test("/todo-clear empties the list regardless of status, once", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const notified: string[] = [];
+	const ctx = {
+		...fakeCtx("session-10"),
+		ui: { notify: (message: string) => notified.push(message) },
+	};
+	await host.emit("session_start", { type: "session_start" }, ctx);
+	const tool = host.tools[0];
+	await tool.execute("c1", { action: "create", tasks: [{ subject: "a" }, { subject: "b" }] }, undefined, undefined, ctx);
+	await tool.execute("c2", { action: "update", id: 2, status: "in_progress" }, undefined, undefined, ctx);
+
+	const snapshots = () => host.entries.filter((entry) => entry.customType === STATE_ENTRY_TYPE);
+	const written = snapshots().length;
+
+	// Open tasks are no reason to refuse: the command is the user's escape hatch.
+	await host.commandHandler("todo-clear")("", ctx);
+	assert.equal(snapshots().length, written + 1);
+	assert.deepEqual((snapshots().at(-1)?.data as { tasks: unknown[] }).tasks, []);
+	assert.match(notified.join("\n"), /cleared/i);
+
+	// Already empty: no second entry, and the user is told there was nothing to do.
+	await host.commandHandler("todo-clear")("", ctx);
+	assert.equal(snapshots().length, written + 1);
+	assert.match(notified.at(-1) ?? "", /no tasks/i);
 });
 
 test("state is replayed from the branch on a resumed session", async () => {

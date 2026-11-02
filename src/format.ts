@@ -60,6 +60,10 @@ export function formatMutationResult(
 		return lines.join("\n");
 	}
 
+	if (params.action === "clear") {
+		return "List cleared. No tasks tracked.";
+	}
+
 	const open = openTasks(state);
 	const head = changed ? heading(state) : `${heading(state)} (no change)`;
 	if (open.length === 0) {
@@ -112,13 +116,4 @@ export function formatReminder(state: TaskState): string {
 		"Use todo update with the ids above. Do not create duplicate tasks for them.",
 	];
 	return lines.join("\n");
-}
-
-/** Rows for the overlay, newest state first, open tasks before completed ones. */
-export function overlayRows(state: TaskState): string[] {
-	const visible = visibleTasks(state);
-	if (visible.length === 0) return [];
-	const order: Record<string, number> = { in_progress: 0, pending: 1, completed: 2, deleted: 3 };
-	const sorted = [...visible].sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.id - b.id);
-	return sorted.map(taskLine);
 }

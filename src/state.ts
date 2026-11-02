@@ -168,6 +168,11 @@ export function applyMutation(state: TaskState, params: MutationParams, now = Da
 
 	switch (params.action) {
 		case "create": {
+			// A list with nothing open is one finished unit of work: creating the next
+			// task starts a new one, so the old rows go. Open tasks mean the unit is
+			// still running, and then every row stays until the whole list is done.
+			// Without this, each request adds rows that nothing ever removes.
+			if (!hasOpenTasks(next)) next.tasks = [];
 			const seeds = params.tasks;
 			if (seeds !== undefined) {
 				if (params.subject !== undefined) {
@@ -214,9 +219,13 @@ export function applyMutation(state: TaskState, params: MutationParams, now = Da
 					}
 				}
 				if (params.status === "deleted") {
+					// `deleted` is terminal, and a tombstone is not worth a row: drop it now
+					// so the list cannot grow without bound.
+					next.tasks = next.tasks.filter((candidate) => candidate.id !== task.id);
 					for (const other of next.tasks) {
 						other.blockedBy = other.blockedBy.filter((id) => id !== task.id);
 					}
+					return { state: next, changed: true };
 				}
 				task.status = params.status;
 				changed = true;
@@ -283,9 +292,9 @@ export function applyMutation(state: TaskState, params: MutationParams, now = Da
 			if (params.id === undefined) throw new TodoError("missing_id", "delete needs an id.");
 			const task = next.tasks.find((candidate) => candidate.id === params.id);
 			if (!task) throw new TodoError("unknown_id", `No task with id ${params.id}.`);
-			if (task.status === "deleted") return { state: next, changed: false };
-			task.status = "deleted";
-			task.updatedAt = now;
+			// Same as `update status: deleted`: the row leaves the list, and the id is
+			// dropped from every `blockedBy` so no edge points at nothing.
+			next.tasks = next.tasks.filter((candidate) => candidate.id !== task.id);
 			for (const other of next.tasks) {
 				other.blockedBy = other.blockedBy.filter((id) => id !== task.id);
 			}
@@ -293,14 +302,8 @@ export function applyMutation(state: TaskState, params: MutationParams, now = Da
 		}
 
 		case "clear": {
-			let changed = false;
-			for (const task of next.tasks) {
-				if (task.status === "deleted") continue;
-				task.status = "deleted";
-				task.updatedAt = now;
-				changed = true;
-			}
-			for (const task of next.tasks) task.blockedBy = [];
+			const changed = next.tasks.length > 0;
+			next.tasks = [];
 			return { state: next, changed };
 		}
 
@@ -370,14 +373,22 @@ export function replayFromBranch(entries: readonly SnapshotEntryLike[]): TaskSta
 		const data = entry.data as Partial<TaskSnapshot> | undefined;
 		if (!data || data.version !== 1 || !Array.isArray(data.tasks)) continue;
 		const tasks: Task[] = [];
+		// `maxId` covers tombstones too, so an id that an older version wrote as
+		// deleted is never handed out again.
+		let usable = 0;
+		let maxId = 0;
 		for (const raw of data.tasks) {
 			const task = reviveTask(raw);
-			if (task) tasks.push(task);
+			if (!task) continue;
+			usable += 1;
+			maxId = Math.max(maxId, task.id);
+			// Older versions kept tombstones on the list; today they are dropped on write.
+			if (task.status === "deleted") continue;
+			tasks.push(task);
 		}
-		// A snapshot whose rows are all unusable is corruption, not an empty list:
+		// A snapshot without a single usable row is corruption, not an empty list:
 		// keep walking back so it cannot wipe a valid older snapshot.
-		if (tasks.length === 0 && data.tasks.length > 0) continue;
-		const maxId = tasks.reduce((max, task) => Math.max(max, task.id), 0);
+		if (usable === 0 && data.tasks.length > 0) continue;
 		const nextId =
 			typeof data.nextId === "number" && data.nextId > maxId ? data.nextId : maxId + 1;
 		return { tasks, nextId };

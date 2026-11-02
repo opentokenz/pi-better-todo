@@ -88,10 +88,13 @@ export class TodoOverlay {
 		if (c.pending > 0) headingParts.push(`${c.pending} pending`);
 		const heading = headingParts.join(" · ");
 
-		const open = visible.filter((task) => task.status !== "completed");
-		// Completed rows are noise while work is running; they only show on a fully
-		// finished list so the panel still proves what got done.
-		const rows = open.length > 0 ? open : visible;
+		// Completed rows stay on the panel while work is running: the user asked to see
+		// what is already done, not just what is left. Live rows sort first, so the
+		// budget below trims finished work before unfinished work.
+		const order: Record<string, number> = { in_progress: 0, pending: 1, completed: 2, deleted: 3 };
+		const rows = [...visible].sort(
+			(a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.id - b.id,
+		);
 
 		const budget = Math.max(1, this.maxWidgetLines - 1);
 		const shown = rows.slice(0, budget);

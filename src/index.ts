@@ -29,8 +29,8 @@ import {
 	type MessageLike,
 	type SettleOutcome,
 } from "./reminders.ts";
-import { emptyState, counts, replayFromBranch, snapshotOf, type SnapshotEntryLike } from "./state.ts";
-import { registerTodoTool, TODOS_COMMAND } from "./tool.ts";
+import { emptyState, applyMutation, counts, hasOpenTasks, replayFromBranch, snapshotOf, type SnapshotEntryLike } from "./state.ts";
+import { registerTodoTool, CLEAR_COMMAND, TODOS_COMMAND } from "./tool.ts";
 import {
 	REMINDER_MARKER,
 	REMINDER_MESSAGE_TYPE,
@@ -102,6 +102,22 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 				.filter((task) => task.status !== "deleted")
 				.map((task) => `#${task.id} [${task.status}] ${task.activeForm ?? task.subject}`);
 			ctx.ui.notify([line, ...rows].join("\n"), "info");
+		},
+	});
+
+	pi.registerCommand(CLEAR_COMMAND, {
+		description: "Clear this session's todo list, open tasks included",
+		handler: async (_args, ctx) => {
+			const id = sessionId(ctx);
+			// Deliberately status-blind: this is the user's way out when the list no
+			// longer describes the work, so an open task must not block it.
+			const cleared = applyMutation(get(id), { action: "clear" });
+			if (!cleared.changed) {
+				ctx.ui.notify("No tasks to clear.", "info");
+				return;
+			}
+			commit(id, cleared.state);
+			ctx.ui.notify("Todo list cleared.", "info");
 		},
 	});
 
@@ -179,6 +195,14 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 		const id = sessionId(ctx);
 		// Each user prompt starts a fresh run: reset the staleness counters.
 		runs.set(id, { sequence: 0, lastWrite: 0 });
+		// A new prompt is a new unit of work. A finished list is dropped here, so a
+		// long session does not pile one request's rows onto the next; an unfinished
+		// one is kept whole, however many of its tasks are already done.
+		const state = get(id);
+		if (!hasOpenTasks(state)) {
+			const swept = applyMutation(state, { action: "clear" });
+			if (swept.changed) commit(id, swept.state);
+		}
 		const content = formatStateLine(get(id)) ?? EMPTY_LIST_NUDGE;
 		return {
 			message: {

@@ -133,6 +133,41 @@ test("rows are capped and the overflow is announced", () => {
 	assert.match(lines.at(-1) ?? "", /… 2 more/);
 });
 
+test("completed rows stay visible while the list is still running", () => {
+	const { ui, calls } = fakeUi();
+	const overlay = new TodoOverlay();
+	overlay.register(ui);
+
+	let state = populated();
+	state = applyMutation(state, { action: "update", id: 1, status: "completed" }).state;
+	state = applyMutation(state, { action: "update", id: 2, status: "in_progress" }).state;
+	overlay.update(state);
+
+	const lines = renderNow(first(calls), fakeTui().tui, ui.theme);
+	assert.equal(lines.length, 3); // heading + both rows
+	assert.match(lines[1] ?? "", /writing tests/);
+	assert.match(lines[2] ?? "", /<success>✓ read docs/);
+});
+
+test("overflow trims completed rows before live ones", () => {
+	const { ui, calls } = fakeUi();
+	const overlay = new TodoOverlay(3); // heading + 2 rows
+	let state = applyMutation(emptyState(), {
+		action: "create",
+		tasks: [1, 2, 3, 4].map((n) => ({ subject: `task ${n}` })),
+	}).state;
+	state = applyMutation(state, { action: "update", id: 1, status: "completed" }).state;
+	state = applyMutation(state, { action: "update", id: 2, status: "completed" }).state;
+	overlay.register(ui);
+	overlay.update(state);
+
+	const lines = renderNow(first(calls), fakeTui().tui, ui.theme);
+	assert.deepEqual(
+		lines.map((line) => line.replace(/<[^>]+>/g, "").replace(/\*\*/g, "")),
+		["Todos 2/4 · 2 pending", "○ task 3", "○ task 4", "… 2 more"],
+	);
+});
+
 test("a new session context re-registers, because pi cleared the widget", () => {
 	const firstUi = fakeUi();
 	const overlay = new TodoOverlay();

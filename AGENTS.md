@@ -15,6 +15,8 @@
   挤到别的 above-editor widget 下面。更新一律走 `tui.requestRender()`。
 - 会话上下文变更（`/resume`、fork、`/reload`）时 pi 会 `clearExtensionWidgets()`，此时必须重新注册。
 - 浮层为空时返回空行数组，但保持注册：代价是 pi 固定加的 1 行空白，换来位置稳定。
+- **浮层显示全部可见行**，包括进行中的 `completed`：按 `in_progress → pending → completed`、同状态按 id 排序。
+  超出 `maxWidgetLines` 时从尾部截断（先丢已完成的），并补一行 `… N more`。不要改回「只显示未完成」。
 - **清单一旦存在就必须保持更新。** `tool_call` 在两种情况下阻断 `edit`/`write`：有待处理任务却无 `in_progress`；
   或连续 5 次工具调用没有写过清单。`read`/`grep`/`bash` 永不阻断。
 - 阻断后有 5 次调用的宽限期再拦第二次，否则模型无视提醒时会死锁。改动这个宽限期必须同步改测试。
@@ -26,10 +28,17 @@
 - `aborted` / `error` 的 run 永不拦截。
 - 隐藏标记（`REMINDER_MARKER`）落盘，实时任务清单只在 `context` 里替换出来，不落盘。
 - 同一时刻只有一个 `in_progress`：开始新任务会把上一个降回 `pending`。
-- `deleted` 是终态，并且要从所有 `blockedBy` 里移除该 id。
+- **清单有界。** 完成的行只在「整表未完成」期间保留，这是唯一让浮层不无限堆叠的机制：
+  - 新用户请求（`before_agent_start` + `messageType === "user"`）时若没有 open 任务，整表清空并落一份快照；
+  - `create` 时若没有 open 任务，先清空旧行再创建（新 id 继续从 `nextId` 递增）。
+  - 有 open 任务时一律不清理，已完成的 task 全部保留，直到整表完成。
+- `deleted` 是终态，而且是**写入即移除**：`delete`、`update status:deleted`、`clear` 都直接从 `state.tasks` 删掉行，
+  并从所有 `blockedBy` 里移除该 id。id 不复用（`nextId` 单调递增）。
+- 回放时过滤旧版本快照里的 tombstone 行；全 tombstone 的快照是空清单，不是坏数据。
 - 依赖必须存在、不能已删除、不能自指、不能成环；这些校验在写入前完成。
 - 每次状态变更都 `appendEntry` 一个完整快照；回放取活动分支上最新的**结构合法**快照，坏快照跳过而不是覆盖。
-- 工具名固定为 `todo`：它是历史回放和权限配置的键，不要改。
+- 工具名固定为 `todo`：它是历史回放和权限配置的键，不要改。命令 `/todos`、`/todo-clear` 同理。
+- `/todo-clear` 是用户逃生口：不看状态直接清空并落快照；清单已空时不再写条目，只提示无需清理。
 
 ## 测试
 

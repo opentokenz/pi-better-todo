@@ -93,7 +93,41 @@ test("deleting a task drops its id from other tasks' blockedBy", () => {
 	state = update(state, { id: 2, addBlockedBy: [1] });
 	assert.deepEqual(state.tasks[1]?.blockedBy, [1]);
 	state = applyMutation(state, { action: "delete", id: 1 }).state;
-	assert.deepEqual(state.tasks[1]?.blockedBy, []);
+	assert.deepEqual(state.tasks.map((task) => task.id), [2]);
+	assert.deepEqual(state.tasks[0]?.blockedBy, []);
+});
+
+test("delete removes the row and never reuses its id", () => {
+	let state = create(emptyState(), { tasks: [{ subject: "a" }, { subject: "b" }] });
+	state = applyMutation(state, { action: "delete", id: 2 }).state;
+	assert.deepEqual(
+		state.tasks.map((task) => task.id),
+		[1],
+	);
+
+	// A long session must not accumulate dead rows: the next task takes a fresh id
+	// from nextId, not the freed one.
+	state = create(state, { subject: "c" });
+	assert.deepEqual(
+		state.tasks.map((task) => task.id),
+		[1, 3],
+	);
+});
+
+test("update to deleted removes the row too", () => {
+	let state = create(emptyState(), { tasks: [{ subject: "a" }, { subject: "b" }] });
+	const result = applyMutation(state, { action: "update", id: 1, status: "deleted" });
+	assert.equal(result.changed, true);
+	assert.deepEqual(
+		result.state.tasks.map((task) => task.id),
+		[2],
+	);
+
+	// Gone from the list means the tool reports it as unknown, not as a tombstone.
+	assert.throws(
+		() => applyMutation(result.state, { action: "update", id: 1, status: "pending" }),
+		(error: unknown) => error instanceof TodoError && error.code === "unknown_id",
+	);
 });
 
 test("dependencies must exist, cannot be self, cannot cycle", () => {
@@ -115,15 +149,44 @@ test("dependencies must exist, cannot be self, cannot cycle", () => {
 	);
 });
 
-test("clear tombstones everything and drops dependencies", () => {
-	let state = create(emptyState(), { tasks: [{ subject: "a" }, { subject: "b" }] });
-	state = update(state, { id: 2, blockedBy: [1] });
+test("clear physically empties the list", () => {
+	const state = create(emptyState(), { tasks: [{ subject: "a" }, { subject: "b" }] });
 	const result = applyMutation(state, { action: "clear" });
 	assert.equal(result.changed, true);
+	assert.deepEqual(result.state.tasks, []);
 	assert.equal(hasOpenTasks(result.state), false);
+
+	// Clearing an empty list is a no-op, so auto-clearing never writes entries.
+	assert.equal(applyMutation(result.state, { action: "clear" }).changed, false);
+});
+
+test("create sweeps a finished list, and only a finished one", () => {
+	// A completed list is one finished unit of work: the next task starts a new one,
+	// so its rows go. Open tasks mean the unit is still running, so nothing is swept.
+	let finished = create(emptyState(), { tasks: [{ subject: "a" }, { subject: "b" }] });
+	finished = update(finished, { id: 1, status: "completed" });
+	finished = update(finished, { id: 2, status: "completed" });
+	const swept = create(finished, { subject: "next" });
 	assert.deepEqual(
-		result.state.tasks.map((task) => task.blockedBy),
-		[[], []],
+		swept.tasks.map((task) => task.id),
+		[3],
+	);
+	assert.equal(swept.nextId, 4);
+
+	const running = create(emptyState(), { tasks: [{ subject: "a" }, { subject: "b" }] });
+	const still = update(running, { id: 1, status: "completed" });
+	assert.deepEqual(
+		create(still, { subject: "next" }).tasks.map((task) => task.id),
+		[1, 2, 3],
+	);
+});
+
+test("batch create sweeps a finished list too", () => {
+	const finished = update(create(emptyState(), { subject: "done" }), { id: 1, status: "completed" });
+	const next = create(finished, { tasks: [{ subject: "x" }, { subject: "y" }] });
+	assert.deepEqual(
+		next.tasks.map((task) => task.id),
+		[2, 3],
 	);
 });
 
@@ -180,4 +243,47 @@ test("replay ignores entries from other extensions and repairs nextId", () => {
 
 test("replay of an empty branch starts clean", () => {
 	assert.deepEqual(replayFromBranch([]), { tasks: [], nextId: 1 });
+});
+
+test("replay drops tombstones written by older versions but keeps ids monotonic", () => {
+	const replayed = replayFromBranch([
+		{
+			type: "custom",
+			customType: STATE_ENTRY_TYPE,
+			data: {
+				version: 1,
+				tasks: [
+					{ id: 1, subject: "done", status: "completed", blockedBy: [] },
+					{ id: 5, subject: "gone", status: "deleted", blockedBy: [] },
+				],
+				nextId: 6,
+			},
+		},
+	]);
+	assert.deepEqual(
+		replayed.tasks.map((task) => task.id),
+		[1],
+	);
+	// The tombstone's id must not be handed out again.
+	assert.equal(replayed.nextId, 6);
+});
+
+test("replay of an all-tombstone snapshot is empty, not corruption", () => {
+	// An old version's `clear` wrote a snapshot whose rows were all deleted. That is a
+	// real empty list; walking further back would resurrect work the user cleared.
+	const branch = [
+		{ type: "custom", customType: STATE_ENTRY_TYPE, data: snapshotOf(create(emptyState(), { subject: "stale" })) },
+		{
+			type: "custom",
+			customType: STATE_ENTRY_TYPE,
+			data: {
+				version: 1,
+				tasks: [{ id: 4, subject: "cleared", status: "deleted", blockedBy: [] }],
+				nextId: 5,
+			},
+		},
+	];
+	const replayed = replayFromBranch(branch);
+	assert.deepEqual(replayed.tasks, []);
+	assert.equal(replayed.nextId, 5);
 });
