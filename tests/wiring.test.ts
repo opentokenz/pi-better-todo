@@ -1,0 +1,261 @@
+/**
+ * End-to-end wiring test: exercises the real handlers the extension registers,
+ * against a minimal host surface. No business logic is reimplemented here — the
+ * fake only records what pi would record.
+ */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+import piBetterTodo, { STATE_LINE_MESSAGE_TYPE } from "../src/index.ts";
+import { REMINDER_MARKER, REMINDER_MESSAGE_TYPE, STATE_ENTRY_TYPE } from "../src/types.ts";
+
+type Handler = (event: unknown, ctx: unknown) => unknown;
+
+interface FakeHost {
+	pi: ExtensionAPI;
+	tools: any[];
+	commands: string[];
+	entries: { type: string; customType: string; data: unknown }[];
+	emit(event: string, payload: unknown, ctx: unknown): Promise<unknown>;
+	hasHandler(event: string): boolean;
+}
+
+function fakeHost(): FakeHost {
+	const tools: any[] = [];
+	const commands: string[] = [];
+	const entries: { type: string; customType: string; data: unknown }[] = [];
+	const handlers = new Map<string, Handler[]>();
+
+	const pi = {
+		registerTool: (tool: unknown) => tools.push(tool),
+		registerCommand: (name: string) => commands.push(name),
+		on: (event: string, handler: Handler) => {
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
+			return () => {};
+		},
+		appendEntry: (customType: string, data: unknown) =>
+			entries.push({ type: "custom", customType, data }),
+	} as unknown as ExtensionAPI;
+
+	return {
+		pi,
+		tools,
+		commands,
+		entries,
+		hasHandler: (event) => handlers.has(event),
+		async emit(event, payload, ctx) {
+			let result: unknown;
+			for (const handler of handlers.get(event) ?? []) {
+				const out = await handler(payload, ctx);
+				if (out !== undefined) result = out;
+			}
+			return result;
+		},
+	};
+}
+
+function fakeCtx(sessionId: string, branch: unknown[] = []) {
+	return {
+		hasUI: false,
+		sessionManager: {
+			getSessionId: () => sessionId,
+			getBranch: () => branch,
+		},
+	};
+}
+
+test("registers one tool, one command, and every hook the design needs", () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+
+	assert.equal(host.tools.length, 1);
+	const tool = host.tools[0];
+	assert.equal(tool.name, "todo");
+	assert.equal(tool.label, "Todo");
+	assert.deepEqual(host.commands, ["todos"]);
+	for (const event of [
+		"session_start",
+		"session_compact",
+		"session_tree",
+		"session_shutdown",
+		"tool_execution_end",
+		"before_agent_start",
+		"agent_before_settle",
+		"context",
+	]) {
+		assert.equal(host.hasHandler(event), true, `missing handler: ${event}`);
+	}
+	// The guidance is the actual fix for "the model never creates todos".
+	const guidelines: string[] = tool.promptGuidelines;
+	assert.ok(guidelines.length >= 5);
+	assert.match(guidelines.join("\n"), /8 or more tool calls/);
+	assert.match(guidelines.join("\n"), /When in doubt, create it/);
+});
+
+test("tool schema accepts a realistic call and rejects a bad action", () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const schema = host.tools[0].parameters;
+
+	// Plain structural assertion — the schema is a JSON Schema object, not a TypeBox-only shape.
+	assert.equal(schema.type, "object");
+	assert.ok(Array.isArray(schema.properties.action.enum));
+	assert.deepEqual(schema.properties.task_1, undefined);
+	assert.ok(schema.properties.tasks.items.properties.subject.type === "string");
+});
+
+test("full turn: create persists a snapshot, turn start injects, settle intercepts, context expands", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("session-1");
+
+	await host.emit("session_start", { type: "session_start" }, ctx);
+
+	const tool = host.tools[0];
+	const created = await tool.execute(
+		"call-1",
+		{ action: "create", tasks: [{ subject: "read docs" }, { subject: "write tests" }] },
+		undefined,
+		undefined,
+		ctx,
+	);
+	assert.equal(created.isError, undefined);
+	assert.match(String(created.content[0].text), /0\/2 done/);
+
+	// 1. Every state change lands on the branch.
+	const snapshots = host.entries.filter((entry) => entry.customType === STATE_ENTRY_TYPE);
+	assert.equal(snapshots.length, 1);
+	assert.equal((snapshots[0]?.data as { tasks: unknown[] }).tasks.length, 2);
+
+	// 2. Turn start injects the digest because two tasks are open.
+	const start = (await host.emit("before_agent_start", { type: "before_agent_start" }, ctx)) as {
+		message?: { customType: string; content: string };
+	};
+	assert.equal(start?.message?.customType, STATE_LINE_MESSAGE_TYPE);
+	assert.match(start?.message?.content ?? "", /2 open/);
+
+	// 3. The model claims it is done: settlement is blocked with a hidden marker.
+	const settle = (await host.emit(
+		"agent_before_settle",
+		{
+			type: "agent_before_settle",
+			outcome: "completed",
+			entries: [],
+			continue: false,
+			context: { contextMessages: [{ role: "user", content: "do it" }] },
+		},
+		ctx,
+	)) as { entries: { customType: string; content: string; display: boolean }[]; continue: boolean };
+	assert.equal(settle?.continue, true);
+	const marker = settle?.entries.at(-1);
+	assert.equal(marker?.customType, REMINDER_MESSAGE_TYPE);
+	assert.equal(marker?.content, REMINDER_MARKER);
+	assert.equal(marker?.display, false);
+
+	// 4. On the request that marker triggers, it is swapped for the live list.
+	const expanded = (await host.emit(
+		"context",
+		{
+			type: "context",
+			messages: [{ role: "user", content: "do it" }, { role: "custom", customType: REMINDER_MESSAGE_TYPE, content: REMINDER_MARKER }],
+		},
+		ctx,
+	)) as { messages: { content: string }[] };
+	assert.match(expanded.messages.at(-1)?.content ?? "", /#1/);
+	assert.match(expanded.messages.at(-1)?.content ?? "", /not finished/);
+
+	// 5. A second settle in the same prompt is not blocked again.
+	const second = await host.emit(
+		"agent_before_settle",
+		{
+			type: "agent_before_settle",
+			outcome: "completed",
+			entries: [],
+			continue: false,
+			context: {
+				contextMessages: [
+					{ role: "user", content: "do it" },
+					{ role: "custom", customType: REMINDER_MESSAGE_TYPE, content: REMINDER_MARKER },
+					{ role: "assistant", content: "done" },
+				],
+			},
+		},
+		ctx,
+	);
+	assert.equal(second, undefined);
+});
+
+test("a clean session gets no digest and no interception", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("session-2");
+
+	await host.emit("session_start", { type: "session_start" }, ctx);
+	assert.equal(await host.emit("before_agent_start", { type: "before_agent_start" }, ctx), undefined);
+
+	const settle = await host.emit(
+		"agent_before_settle",
+		{
+			type: "agent_before_settle",
+			outcome: "completed",
+			entries: [],
+			continue: false,
+			context: { contextMessages: [{ role: "user", content: "hi" }] },
+		},
+		ctx,
+	);
+	assert.equal(settle, undefined);
+});
+
+test("state is replayed from the branch on a resumed session", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+
+	// Simulate a session file: one snapshot from an earlier run.
+	const branch = [
+		{
+			type: "custom",
+			customType: STATE_ENTRY_TYPE,
+			data: {
+				version: 1,
+				tasks: [
+					{ id: 3, subject: "resumed work", status: "in_progress", blockedBy: [], createdAt: 0, updatedAt: 0 },
+				],
+				nextId: 4,
+			},
+		},
+	];
+	const ctx = fakeCtx("session-3", branch);
+	await host.emit("session_start", { type: "session_start" }, ctx);
+
+	const start = (await host.emit("before_agent_start", { type: "before_agent_start" }, ctx)) as {
+		message?: { content: string };
+	};
+	assert.match(start?.message?.content ?? "", /resumed work/);
+});
+
+test("aborted runs are never intercepted", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("session-4");
+	await host.emit("session_start", { type: "session_start" }, ctx);
+	await host.tools[0].execute("call-1", { action: "create", subject: "x" }, undefined, undefined, ctx);
+
+	const settle = await host.emit(
+		"agent_before_settle",
+		{
+			type: "agent_before_settle",
+			outcome: "aborted",
+			entries: [],
+			continue: false,
+			context: { contextMessages: [{ role: "user", content: "stop" }] },
+		},
+		ctx,
+	);
+	assert.equal(settle, undefined);
+});

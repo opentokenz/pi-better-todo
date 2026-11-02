@@ -1,0 +1,43 @@
+{
+  "name": "pi-better-todo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A todo list that feeds its state back to the model and refuses to let a run finish while tasks are open",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "todo"
+  ],
+  "license": "MIT",
+  "author": "opentokenz",
+  "homepage": "https://github.com/opentokenz/pi-better-todo#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/opentokenz/pi-better-todo.git"
+  },
+  "bugs": {
+    "url": "https://github.com/opentokenz/pi-better-todo/issues"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.3"
+  }
+}
