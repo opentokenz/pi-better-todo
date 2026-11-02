@@ -22,12 +22,14 @@ import { EMPTY_LIST_NUDGE, formatStateLine } from "./format.ts";
 import { TodoOverlay } from "./overlay.ts";
 import {
 	expandReminderMarker,
+	formatStaleBlock,
 	openTaskIds,
+	shouldBlockStaleUpdate,
 	shouldInterceptSettle,
 	type MessageLike,
 	type SettleOutcome,
 } from "./reminders.ts";
-import { emptyState, replayFromBranch, snapshotOf, type SnapshotEntryLike } from "./state.ts";
+import { emptyState, counts, replayFromBranch, snapshotOf, type SnapshotEntryLike } from "./state.ts";
 import { registerTodoTool, TODOS_COMMAND } from "./tool.ts";
 import {
 	REMINDER_MARKER,
@@ -41,13 +43,35 @@ import {
 /** Custom message type of the turn-start digest. */
 export const STATE_LINE_MESSAGE_TYPE = "pi-better-todo-state-line";
 
+/** Actions that change the list; `list` and `get` are reads and do not refresh it. */
+const WRITE_ACTIONS = new Set(["create", "update", "delete", "clear"]);
+
+interface RunTracking {
+	/** Tool calls in the current run, this one included. */
+	sequence: number;
+	/** Sequence of the last `todo` write in this run. */
+	lastWrite: number;
+	/** Sequence of the last stale-block, to stop a retry loop. */
+	blockedAt?: number;
+}
+
 function sessionId(ctx: ExtensionContext): string {
 	return ctx.sessionManager.getSessionId();
 }
 
 export default function piBetterTodo(pi: ExtensionAPI): void {
 	const sessions = new Map<string, TaskState>();
+	const runs = new Map<string, RunTracking>();
 	const overlay = new TodoOverlay(loadConfig().maxWidgetLines);
+
+	const tracking = (id: string): RunTracking => {
+		let entry = runs.get(id);
+		if (!entry) {
+			entry = { sequence: 0, lastWrite: 0 };
+			runs.set(id, entry);
+		}
+		return entry;
+	};
 
 	const get = (id: string): TaskState => sessions.get(id) ?? emptyState();
 
@@ -108,6 +132,7 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		sessions.delete(sessionId(ctx));
+		runs.delete(sessionId(ctx));
 		if (ctx.hasUI) overlay.dispose();
 	});
 
@@ -116,13 +141,45 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 		if (ctx.hasUI) refresh(sessionId(ctx));
 	});
 
+	// ── Hard half: a list that exists must stay current ─────────────────────
+	// Creating a list is optional. Once one exists with open tasks, a file
+	// mutation after several calls without an update is blocked, so the list can
+	// never drift out of date while the work moves on.
+	pi.on("tool_call", async (event, ctx) => {
+		const id = sessionId(ctx);
+		const run = tracking(id);
+		run.sequence += 1;
+		const action = (event.input as { action?: unknown } | undefined)?.action;
+		if (event.toolName === TOOL_NAME && typeof action === "string" && WRITE_ACTIONS.has(action)) {
+			run.lastWrite = run.sequence;
+			return undefined;
+		}
+
+		const state = get(id);
+		const c = counts(state);
+		const gate = {
+			toolName: event.toolName,
+			pending: c.pending,
+			inProgress: c.in_progress,
+			sequence: run.sequence,
+			lastWrite: run.lastWrite,
+			...(run.blockedAt === undefined ? {} : { blockedAt: run.blockedAt }),
+		};
+		if (!shouldBlockStaleUpdate(gate)) return undefined;
+		run.blockedAt = run.sequence;
+		return { block: true, reason: formatStaleBlock(state, gate) };
+	});
+
 	// ── Injection 1: turn-start digest ──────────────────────────────────────
 	// The empty-list variant repeats the create-criterion at the tail of the
 	// context, where the decision to start editing is actually made: one measured
 	// probe task never considered the `todo` tool with the rules block alone.
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (event.messageType !== "user") return undefined;
-		const content = formatStateLine(get(sessionId(ctx))) ?? EMPTY_LIST_NUDGE;
+		const id = sessionId(ctx);
+		// Each user prompt starts a fresh run: reset the staleness counters.
+		runs.set(id, { sequence: 0, lastWrite: 0 });
+		const content = formatStateLine(get(id)) ?? EMPTY_LIST_NUDGE;
 		return {
 			message: {
 				customType: STATE_LINE_MESSAGE_TYPE,

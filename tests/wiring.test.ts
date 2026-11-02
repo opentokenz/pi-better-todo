@@ -280,3 +280,50 @@ test("aborted runs are never intercepted", async () => {
 	);
 	assert.equal(settle, undefined);
 });
+
+// ── Stale-list gate through the real handlers ─────────────────────────────
+
+test("a pending-only list blocks the first file mutation until a task is started", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("session-6");
+	await host.emit("session_start", { type: "session_start" }, ctx);
+	await host.emit("before_agent_start", { type: "before_agent_start", messageType: "user" }, ctx);
+
+	const call = async (toolName: string, input: Record<string, unknown> = {}) =>
+		host.emit("tool_call", { type: "tool_call", toolName, input }, ctx);
+
+	// Create two tasks; in a real run the todo call itself fires tool_call first.
+	assert.equal(await call("todo", { action: "create", subject: "one" }), undefined);
+	await host.tools[0].execute("c1", { action: "create", subject: "one" }, undefined, undefined, ctx);
+	await host.tools[0].execute("c2", { action: "create", subject: "two" }, undefined, undefined, ctx);
+
+	// Reads keep working while nothing is started.
+	assert.equal(await call("read"), undefined);
+	assert.equal(await call("bash"), undefined);
+
+	const blocked = (await call("edit", { path: "src/a.ts" })) as { block?: boolean; reason?: string };
+	assert.equal(blocked?.block, true);
+	assert.match(blocked?.reason ?? "", /none is in progress/);
+	assert.match(blocked?.reason ?? "", /#1/);
+
+	// Retrying without changing the list is allowed through, so no deadlock.
+	assert.equal(await call("edit", { path: "src/a.ts" }), undefined);
+
+	// Starting a task re-arms cleanly: no block.
+	assert.equal(await call("todo", { action: "update", id: 2, status: "in_progress" }), undefined);
+	await host.tools[0].execute("c3", { action: "update", id: 2, status: "in_progress" }, undefined, undefined, ctx);
+	assert.equal(await call("edit", { path: "src/a.ts" }), undefined);
+});
+
+test("a list with nothing open never blocks", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("session-7");
+	await host.emit("session_start", { type: "session_start" }, ctx);
+
+	for (let i = 0; i < 8; i += 1) {
+		assert.equal(await host.emit("tool_call", { type: "tool_call", toolName: "read", input: {} }, ctx), undefined);
+	}
+	assert.equal(await host.emit("tool_call", { type: "tool_call", toolName: "edit", input: {} }, ctx), undefined);
+});

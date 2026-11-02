@@ -4,8 +4,11 @@ import { test } from "node:test";
 import { formatReminder, formatStateLine, formatMutationResult } from "../src/format.ts";
 import {
 	expandReminderMarker,
+	formatStaleBlock,
 	isReminderMessage,
+	isUnstarted,
 	remindedSinceLastPrompt,
+	shouldBlockStaleUpdate,
 	shouldInterceptSettle,
 } from "../src/reminders.ts";
 import { applyMutation, emptyState } from "../src/state.ts";
@@ -93,4 +96,51 @@ test("tool result reports the transition and what is left", () => {
 	const text = formatMutationResult({ action: "update", id: 1, status: "completed" }, state, result.changed);
 	assert.match(text, /1\/2 done/);
 	assert.match(text, /#2/);
+});
+
+// ── Stale-list gate: a list that exists must stay current ──────────────────
+
+const gate = (over: Partial<Parameters<typeof shouldBlockStaleUpdate>[0]> = {}) => ({
+	toolName: "edit",
+	pending: 0,
+	inProgress: 1,
+	sequence: 10,
+	lastWrite: 9,
+	...over,
+});
+
+test("an unstarted list blocks the very first file mutation", () => {
+	// Three tasks pending, nothing started: the common "created then abandoned" shape.
+	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 4, lastWrite: 3 })), true);
+	assert.equal(isUnstarted({ pending: 3, inProgress: 0 }), true);
+});
+
+test("a started list only blocks after sustained drift", () => {
+	assert.equal(shouldBlockStaleUpdate(gate({ inProgress: 1, sequence: 13, lastWrite: 9 })), false, "4 calls: fresh");
+	assert.equal(shouldBlockStaleUpdate(gate({ inProgress: 1, sequence: 14, lastWrite: 9 })), true, "5 calls: stale");
+});
+
+test("reads, bash, and a finished list are never blocked", () => {
+	for (const toolName of ["read", "grep", "bash", "ls", "todo"]) {
+		assert.equal(shouldBlockStaleUpdate(gate({ toolName, pending: 3, inProgress: 0 })), false, toolName);
+	}
+	assert.equal(shouldBlockStaleUpdate(gate({ pending: 0, inProgress: 0 })), false);
+	assert.equal(shouldBlockStaleUpdate(gate({ pending: 0, inProgress: 0, sequence: 99 })), false);
+});
+
+test("one block per stale window keeps a retry loop from deadlocking", () => {
+	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 5, blockedAt: 4 })), false, "immediate retry passes");
+	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 8, blockedAt: 4 })), false);
+	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 9, blockedAt: 4 })), true, "new window blocks");
+});
+
+test("the block message says which task to start", () => {
+	const unstarted = formatStaleBlock(build(), { pending: 1, inProgress: 0, sequence: 4, lastWrite: 3 });
+	assert.match(unstarted, /1 task is pending and none is in progress/);
+	assert.match(unstarted, /#1/);
+	assert.match(unstarted, /retry this call/);
+
+	const drift = formatStaleBlock(build(), { pending: 1, inProgress: 1, sequence: 15, lastWrite: 9 });
+	assert.match(drift, /not been updated for 6 tool calls/);
+	assert.match(drift, /In progress: #2 writing tests/);
 });

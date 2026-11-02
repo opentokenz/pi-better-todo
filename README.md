@@ -58,6 +58,20 @@ Fires **at most once per user prompt**, is skipped for `aborted` and `error` run
 the first `bash`/`read`/`edit` when the request will likely need 8+ tool calls, touches 3+ files, or has 2+
 deliverables — and that "when in doubt, create it".
 
+**4. A list that exists must stay current.** Creating a list is optional; a stale list is not allowed. The
+`tool_call` hook blocks an `edit` or `write` when:
+
+- tasks are pending and **none is in progress** — the "created then abandoned" shape, caught on the very first
+  file mutation; or
+- nothing has been written to the list for 5 tool calls.
+
+The block reason names the open tasks and what to call. Reads, searches and `bash` are never blocked, and a retry
+inside the same window passes through, so a model that disagrees cannot deadlock a run.
+
+Measured on a probe that creates three tasks and is then told never to update them: the first `edit` was blocked
+with `Blocked: 3 tasks are pending and none is in progress`, the model marked one `in_progress`, and the run
+finished with all three closed.
+
 ## Install
 
 ```sh
@@ -125,11 +139,14 @@ and the final task states. It needs a working provider and spends tokens, so it 
 
 ## Limits
 
+- **Creating a list is still a judgement call**, roughly 2 in 3 multi-step runs. The extension does not force one:
+  forcing ceremony onto a three-line fix costs more than it returns.
+- Once a list exists, the gate guarantees the work cannot start while the list is all-pending, and cannot drift more
+  than 5 calls without an update. It cannot force a status change per file — a model that marks one task
+  `in_progress` may still do three edits before closing it.
 - No plan-mode integration: todos are created by the model, not seeded from an approved plan.
 - No custom tool renderers — the tool result is plain text and the overlay carries the visual state.
 - No i18n; UI strings are English.
-- Prompt guidance has a ceiling: a task the model judges trivial gets no list, even when it touches three files. In the
-  bench, the three-deliverable prompt triggers in roughly half its runs.
 
 ## Development
 

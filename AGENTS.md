@@ -15,6 +15,10 @@
   挤到别的 above-editor widget 下面。更新一律走 `tui.requestRender()`。
 - 会话上下文变更（`/resume`、fork、`/reload`）时 pi 会 `clearExtensionWidgets()`，此时必须重新注册。
 - 浮层为空时返回空行数组，但保持注册：代价是 pi 固定加的 1 行空白，换来位置稳定。
+- **清单一旦存在就必须保持更新。** `tool_call` 在两种情况下阻断 `edit`/`write`：有待处理任务却无 `in_progress`；
+  或连续 5 次工具调用没有写过清单。`read`/`grep`/`bash` 永不阻断。
+- 阻断后有 5 次调用的宽限期再拦第二次，否则模型无视提醒时会死锁。改动这个宽限期必须同步改测试。
+- 创建清单仍不强制：本扩展只保证「有清单时清单不能失真」，不保证一定建清单。
 
 - **两种注入，别的都不要加。** 回合开始注入一行摘要（`before_agent_start`），收工前拦截一次
   （`agent_before_settle` + `context`）。不允许每轮轮询式注入，也不允许改系统提示词。
