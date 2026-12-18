@@ -21,6 +21,7 @@ import { loadConfig } from "./config.ts";
 import { EMPTY_LIST_NUDGE, formatStateLine } from "./format.ts";
 import { TodoOverlay } from "./overlay.ts";
 import {
+	countsAsProgress,
 	expandReminderMarker,
 	formatStaleBlock,
 	openTaskIds,
@@ -47,7 +48,7 @@ export const STATE_LINE_MESSAGE_TYPE = "pi-better-todo-state-line";
 const WRITE_ACTIONS = new Set(["create", "update", "delete", "clear"]);
 
 interface RunTracking {
-	/** Tool calls in the current run, this one included. */
+	/** Progress calls in the current run, this one included. */
 	sequence: number;
 	/** Sequence of the last `todo` write in this run. */
 	lastWrite: number;
@@ -164,12 +165,15 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event, ctx) => {
 		const id = sessionId(ctx);
 		const run = tracking(id);
-		run.sequence += 1;
-		const action = (event.input as { action?: unknown } | undefined)?.action;
-		if (event.toolName === TOOL_NAME && typeof action === "string" && WRITE_ACTIONS.has(action)) {
-			run.lastWrite = run.sequence;
+		if (event.toolName === TOOL_NAME) {
+			const action = (event.input as { action?: unknown } | undefined)?.action;
+			if (typeof action === "string" && WRITE_ACTIONS.has(action)) run.lastWrite = run.sequence;
 			return undefined;
 		}
+		// Investigation is not drift: reads, searches and questions leave the clock
+		// alone, so a model that reads six files is not blocked on the first edit.
+		if (!countsAsProgress(event.toolName)) return undefined;
+		run.sequence += 1;
 
 		const state = get(id);
 		const c = counts(state);

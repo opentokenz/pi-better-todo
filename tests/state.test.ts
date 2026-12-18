@@ -29,6 +29,25 @@ test("create adds a pending task and advances nextId", () => {
 	assert.equal(state.nextId, 2);
 });
 
+test("a call without a known action names the required field and the options", () => {
+	const missing = (error: unknown) =>
+		error instanceof TodoError &&
+		error.code === "bad_action" &&
+		/`action` is required/.test(error.message) &&
+		["create", "update", "list", "get", "delete", "clear"].every((name) =>
+			error.message.includes(name),
+		);
+
+	assert.throws(() => applyMutation(emptyState(), {} as MutationParams), missing);
+	assert.throws(
+		() => applyMutation(emptyState(), { action: "nope" } as unknown as MutationParams),
+		(error: unknown) =>
+			error instanceof TodoError &&
+			error.code === "bad_action" &&
+			/Unknown action: nope/.test(error.message),
+	);
+});
+
 test("create rejects a blank subject", () => {
 	assert.throws(
 		() => applyMutation(emptyState(), { action: "create", subject: "   " }),

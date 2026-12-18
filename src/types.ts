@@ -110,7 +110,7 @@ const CreateInputSchema = Type.Object({
 export const TodoParamsSchema = Type.Object({
 	action: stringEnum(TASK_ACTIONS, {
 		description:
-			"create (new task, or several independent tasks at once via tasks[]; if nothing is open, the finished list is dropped first), update (change status/fields/dependencies), list (all tasks), get (single task), delete (remove a task), clear (drop the whole list).",
+			"Required in every call. create (new task, or several independent tasks via tasks[]; if nothing is open, the finished list is dropped first), update (change status/fields/dependencies), list (all tasks), get (single task), delete (remove a task), clear (drop the whole list).",
 	}),
 	subject: Type.Optional(
 		Type.String({ description: "Task title. Required for create unless tasks[] is set." }),

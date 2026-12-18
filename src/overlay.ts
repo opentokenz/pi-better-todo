@@ -15,6 +15,7 @@
  */
 
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import { counts, emptyState, visibleTasks } from "./state.ts";
 import { glyphFor } from "./format.ts";
 import { WIDGET_KEY, type Task, type TaskState } from "./types.ts";
@@ -77,7 +78,7 @@ export class TodoOverlay {
 		this.uiCtx = undefined;
 	}
 
-	private render(_width: number): string[] {
+	private render(width: number): string[] {
 		const visible = visibleTasks(this.state);
 		if (visible.length === 0) return [];
 		const theme = this.uiCtx?.theme ?? this.fallbackTheme;
@@ -106,7 +107,10 @@ export class TodoOverlay {
 			const more = `… ${hidden} more`;
 			lines.push(theme ? theme.fg("muted", more) : more);
 		}
-		return lines;
+		// pi throws and drops the whole screen when one widget line is wider than the
+		// terminal, and task subjects are the user's own text. Every line is clipped
+		// here, after theming, so the ellipsis and the reset code stay well-formed.
+		return lines.map((line) => truncateToWidth(line, width, "…"));
 	}
 
 	private renderRow(task: Task, theme: UICtx["theme"] | undefined): string {

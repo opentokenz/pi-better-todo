@@ -308,7 +308,18 @@ export function applyMutation(state: TaskState, params: MutationParams, now = Da
 		}
 
 		default: {
-			throw new TodoError("bad_action", `Unknown action: ${String(params.action)}.`);
+			// Schema validation already rejects a missing `action`, but providers that ignore
+			// `required` still reach here — say what to pass instead of echoing "undefined".
+			if (params.action === undefined) {
+				throw new TodoError(
+					"bad_action",
+					"`action` is required: pass one of create, update, list, get, delete, clear.",
+				);
+			}
+			throw new TodoError(
+				"bad_action",
+				`Unknown action: ${String(params.action)}. Use one of create, update, list, get, delete, clear.`,
+			);
 		}
 	}
 }

@@ -8,6 +8,7 @@ import {
 	isReminderMessage,
 	isUnstarted,
 	remindedSinceLastPrompt,
+	countsAsProgress,
 	shouldBlockStaleUpdate,
 	shouldInterceptSettle,
 } from "../src/reminders.ts";
@@ -116,8 +117,19 @@ test("an unstarted list blocks the very first file mutation", () => {
 });
 
 test("a started list only blocks after sustained drift", () => {
-	assert.equal(shouldBlockStaleUpdate(gate({ inProgress: 1, sequence: 13, lastWrite: 9 })), false, "4 calls: fresh");
-	assert.equal(shouldBlockStaleUpdate(gate({ inProgress: 1, sequence: 14, lastWrite: 9 })), true, "5 calls: stale");
+	assert.equal(shouldBlockStaleUpdate(gate({ inProgress: 1, sequence: 16, lastWrite: 9 })), false, "7 progress calls: fresh");
+	assert.equal(shouldBlockStaleUpdate(gate({ inProgress: 1, sequence: 17, lastWrite: 9 })), true, "8 progress calls: stale");
+});
+
+test("only workspace changes advance the staleness clock", () => {
+	// Investigation must not age the list, or every multi-file task is blocked
+	// right after the model finishes reading.
+	for (const toolName of ["read", "grep", "find", "ls", "todo", "web_search", "ask_user_question", "bash"]) {
+		assert.equal(countsAsProgress(toolName), false, toolName);
+	}
+	for (const toolName of ["edit", "write"]) {
+		assert.equal(countsAsProgress(toolName), true, toolName);
+	}
 });
 
 test("reads, bash, and a finished list are never blocked", () => {
@@ -130,8 +142,8 @@ test("reads, bash, and a finished list are never blocked", () => {
 
 test("one block per stale window keeps a retry loop from deadlocking", () => {
 	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 5, blockedAt: 4 })), false, "immediate retry passes");
-	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 8, blockedAt: 4 })), false);
-	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 9, blockedAt: 4 })), true, "new window blocks");
+	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 11, blockedAt: 4 })), false);
+	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 12, blockedAt: 4 })), true, "new window blocks");
 });
 
 test("the block message says which task to start", () => {
@@ -141,6 +153,6 @@ test("the block message says which task to start", () => {
 	assert.match(unstarted, /retry this call/);
 
 	const drift = formatStaleBlock(build(), { pending: 1, inProgress: 1, sequence: 15, lastWrite: 9 });
-	assert.match(drift, /not been updated for 6 tool calls/);
+	assert.match(drift, /6 edit\/write calls since the todo list was last updated/);
 	assert.match(drift, /In progress: #2 writing tests/);
 });

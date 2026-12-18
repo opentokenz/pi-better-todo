@@ -23,10 +23,22 @@ export const TODOS_COMMAND = "todos";
 /** User-facing escape hatch: clears the list without looking at task status. */
 export const CLEAR_COMMAND = "todo-clear";
 
-const DESCRIPTION =
-	"Manage a task list for tracking multi-step progress. Actions: create (one task, or several independent tasks via tasks[]), update (status, fields, dependencies), list (all tasks, optional status filter), get (one task), delete (remove one task), clear (drop the whole list). Status: pending → in_progress → completed, plus deleted (the row is removed). Creating a task while nothing is open starts a new list, so the previous finished rows are dropped.";
+const DESCRIPTION = [
+	"Manage a task list for tracking multi-step progress.",
+	"",
+	"`action` is required in every call and decides what the other parameters mean:",
+	"- create: add one task (subject) or several independent tasks (tasks[]).",
+	"- update: change one task by id — status, subject, description, activeForm or dependencies.",
+	"- list: show all tasks, optionally filtered by status.",
+	"- get: show one task by id.",
+	"- delete: remove one task by id.",
+	"- clear: drop the whole list.",
+	"",
+	"Status: pending → in_progress → completed, plus deleted (the row is removed). Creating a task while nothing is open starts a new list, so the previous finished rows are dropped.",
+].join("\n");
 
 export const PROMPT_GUIDELINES: string[] = [
+	"Every `todo` call must include `action` (create, update, list, get, delete or clear) — it is required even when other fields are passed.",
 	"Create a `todo` list BEFORE your first bash, read or edit call whenever the request will likely need 8 or more tool calls, touches 3 or more files, or has 2 or more deliverables. Judge by expected tool calls, not by how short the request sounds: a one-line 'fix the theme' often needs dozens of calls.",
 	"Skip `todo` only for a single lookup (one read or grep) or a pure conversation with no tool calls. When in doubt, create it — a short list you finish in two calls costs far less than losing track of a 40-call task.",
 	"Mark a task `in_progress` (with activeForm) BEFORE starting it, and `completed` the moment it is done. Never batch completions. Exactly one task is in_progress at a time: starting a new one demotes the previous one to pending.",
@@ -41,7 +53,7 @@ export function registerTodoTool(pi: ExtensionAPI, store: TodoStore): void {
 		name: TOOL_NAME,
 		label: TOOL_LABEL,
 		description: DESCRIPTION,
-		promptSnippet: "Manage a task list to track multi-step progress",
+		promptSnippet: "Manage a task list to track multi-step progress; `action` is required on every call",
 		promptGuidelines: PROMPT_GUIDELINES,
 		parameters: TodoParamsSchema,
 

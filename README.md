@@ -63,10 +63,12 @@ deliverables — and that "when in doubt, create it".
 
 - tasks are pending and **none is in progress** — the "created then abandoned" shape, caught on the very first
   file mutation; or
-- nothing has been written to the list for 5 tool calls.
+- 8 **explicit mutation calls** (`edit`, `write`) have gone by without a write to the list.
 
-The block reason names the open tasks and what to call. Reads, searches and `bash` are never blocked, and a retry
-inside the same window passes through, so a model that disagrees cannot deadlock a run.
+Reads, searches, web lookups and Bash calls neither age the list nor get blocked. Shell investigations and tests
+were causing false stale blocks; arbitrary shell scripts are not classified by guessed side effects. The model
+must still keep the todo list accurate during shell-driven work. A retry inside the same
+window passes through, so a model that disagrees cannot deadlock a run.
 
 Measured on a probe that creates three tasks and is then told never to update them: the first `edit` was blocked
 with `Blocked: 3 tasks are pending and none is in progress`, the model marked one `in_progress`, and the run
@@ -163,9 +165,9 @@ and the final task states. It needs a working provider and spends tokens, so it 
 
 - **Creating a list is still a judgement call**, roughly 2 in 3 multi-step runs. The extension does not force one:
   forcing ceremony onto a three-line fix costs more than it returns.
-- Once a list exists, the gate guarantees the work cannot start while the list is all-pending, and cannot drift more
-  than 5 calls without an update. It cannot force a status change per file — a model that marks one task
-  `in_progress` may still do three edits before closing it.
+- Once a list exists, the gate checks `edit` and `write` when all tasks are pending or after 8 explicit mutation
+  calls without an update (subject to the retry grace window). Shell-only changes are not counted; the gate is a
+  task-tracking nudge, not a write-permission boundary.
 - No plan-mode integration: todos are created by the model, not seeded from an approved plan.
 - No cross-request history in the UI: once a list is finished and the next request starts, its rows are gone. The
   snapshots stay in the session file, but `/todos` only ever shows the list that is still running.

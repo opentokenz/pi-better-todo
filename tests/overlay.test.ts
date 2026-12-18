@@ -9,6 +9,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { visibleWidth } from "@earendil-works/pi-tui";
+
 import { TodoOverlay } from "../src/overlay.ts";
 import { applyMutation, emptyState } from "../src/state.ts";
 import { WIDGET_KEY } from "../src/types.ts";
@@ -115,6 +117,27 @@ test("rows show the heading, status glyphs and the active label", () => {
 	assert.match(lines[0] ?? "", /1 in progress/);
 	assert.ok(lines.some((line) => line.includes("writing tests")));
 	assert.ok(lines.some((line) => line.startsWith("<accent>◐")));
+});
+
+test("every rendered line fits the width the host passes in", () => {
+	const { ui, calls } = fakeUi();
+	const overlay = new TodoOverlay();
+	overlay.register(ui);
+
+	// A real crash: a task subject from the session log was 118 characters, so the
+	// row rendered 120 columns wide into a 103-column terminal and pi threw.
+	const long = "Shared ask-rules block in use-apex + requirements (mode first, one question)";
+	overlay.update(
+		applyMutation(emptyState(), { action: "create", tasks: [{ subject: long }] }).state,
+	);
+
+	const width = 40;
+	const lines = renderNow(first(calls), fakeTui().tui, ui.theme, width);
+
+	for (const line of lines) {
+		assert.ok(visibleWidth(line) <= width, `line exceeds ${width} columns: ${JSON.stringify(line)}`);
+	}
+	assert.ok(!lines.some((line) => line.includes("one question")), "the tail must be cut, not kept");
 });
 
 test("rows are capped and the overflow is announced", () => {

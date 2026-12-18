@@ -402,6 +402,69 @@ test("a pending-only list blocks the first file mutation until a task is started
 	assert.equal(await call("edit", { path: "src/a.ts" }), undefined);
 });
 
+test("reads, searches and shell commands do not age the list; edits do", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("session-8");
+	await host.emit("session_start", { type: "session_start" }, ctx);
+	await host.emit("before_agent_start", { type: "before_agent_start", messageType: "user" }, ctx);
+
+	const call = async (toolName: string, input: Record<string, unknown> = {}) =>
+		host.emit("tool_call", { type: "tool_call", toolName, input }, ctx);
+	const todo = async (input: Record<string, unknown>) => {
+		await call("todo", input);
+		await host.tools[0].execute("c", input, undefined, undefined, ctx);
+	};
+
+	await todo({ action: "create", subject: "one" });
+	await todo({ action: "create", subject: "two" });
+	await todo({ action: "update", id: 1, status: "in_progress" });
+
+	// Twenty investigation calls are not progress, so the window stays closed.
+	for (let index = 0; index < 20; index += 1) assert.equal(await call("read"), undefined);
+	assert.equal(await call("grep"), undefined);
+
+	for (let index = 1; index <= 7; index += 1) {
+		assert.equal(await call("edit", { path: "src/a.ts" }), undefined, `edit ${index} is inside the window`);
+	}
+	const blocked = (await call("edit", { path: "src/a.ts" })) as { block?: boolean; reason?: string };
+	assert.equal(blocked?.block, true, "the 8th edit with an untouched list is blocked");
+	assert.match(blocked.reason ?? "", /8 edit\/write calls/);
+
+	// Retrying inside the next window passes, so an insisting model cannot deadlock.
+	assert.equal(await call("edit", { path: "src/a.ts" }), undefined);
+	// A write re-arms the window from zero.
+	await todo({ action: "update", id: 2, status: "in_progress" });
+	assert.equal(await call("edit", { path: "src/a.ts" }), undefined);
+});
+
+test("17 shell investigations do not block a subsequent edit or write", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("session-9");
+	await host.emit("session_start", { type: "session_start" }, ctx);
+	await host.emit("before_agent_start", { type: "before_agent_start", messageType: "user" }, ctx);
+
+	const call = async (toolName: string, input: Record<string, unknown> = {}) =>
+		host.emit("tool_call", { type: "tool_call", toolName, input }, ctx);
+	await call("todo", { action: "create", subject: "one" });
+	await host.tools[0].execute("c1", { action: "create", subject: "one" }, undefined, undefined, ctx);
+	await call("todo", { action: "update", id: 1, status: "in_progress" });
+	await host.tools[0].execute("c2", { action: "update", id: 1, status: "in_progress" }, undefined, undefined, ctx);
+
+	for (let index = 0; index < 17; index += 1) {
+		assert.equal(await call("bash", { command: "rg --files src" }), undefined);
+	}
+	assert.equal(await call("edit", { path: "src/a.ts" }), undefined);
+	assert.equal(await call("write", { path: "src/b.ts" }), undefined);
+	for (let index = 0; index < 5; index += 1) {
+		assert.equal(await call("edit", { path: "src/a.ts" }), undefined);
+		assert.equal(await call("bash", { command: "npm test" }), undefined);
+	}
+	const blocked = (await call("write", { path: "src/b.ts" })) as { block?: boolean };
+	assert.equal(blocked?.block, true, "the eighth explicit mutation still triggers the gate");
+});
+
 test("a list with nothing open never blocks", async () => {
 	const host = fakeHost();
 	piBetterTodo(host.pi);
