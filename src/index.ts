@@ -6,12 +6,11 @@
  * - `reminders.ts` when to nudge the model, and what to say
  * - `tool.ts`      the `todo` tool and the guidance the model reads
  *
- * Two injections, per the design agreed in the session:
- * 1. a one-line task digest at the start of every turn that has open tasks;
- * 2. a wrap-up interception that refuses to settle while tasks are open, then
- *    replaces its hidden marker with the live list for that one request.
+ * The model sees a turn-start digest, an occasional edit reminder, and one
+ * wrap-up check for tasks that are still open.
  */
 
+import { resolve } from "node:path";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -21,11 +20,11 @@ import { loadConfig } from "./config.ts";
 import { EMPTY_LIST_NUDGE, formatStateLine } from "./format.ts";
 import { TodoOverlay } from "./overlay.ts";
 import {
-	countsAsProgress,
+	EDIT_REMINDER_LIMIT,
 	expandReminderMarker,
-	formatStaleBlock,
+	formatUnstartedBlock,
+	isFileMutation,
 	openTaskIds,
-	shouldBlockStaleUpdate,
 	shouldInterceptSettle,
 	type MessageLike,
 	type SettleOutcome,
@@ -43,17 +42,13 @@ import {
 
 /** Custom message type of the turn-start digest. */
 export const STATE_LINE_MESSAGE_TYPE = "pi-better-todo-state-line";
-
-/** Actions that change the list; `list` and `get` are reads and do not refresh it. */
-const WRITE_ACTIONS = new Set(["create", "update", "delete", "clear"]);
+const MISSING_LIST_MESSAGE_TYPE = "pi-better-todo-missing-list";
+const MISSING_LIST_FILE_LIMIT = 3;
 
 interface RunTracking {
-	/** Progress calls in the current run, this one included. */
-	sequence: number;
-	/** Sequence of the last `todo` write in this run. */
-	lastWrite: number;
-	/** Sequence of the last stale-block, to stop a retry loop. */
-	blockedAt?: number;
+	editsSinceChange: number;
+	unstartedBlocked: boolean;
+	missingList: Set<string> | "due" | "sent";
 }
 
 function sessionId(ctx: ExtensionContext): string {
@@ -68,7 +63,7 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 	const tracking = (id: string): RunTracking => {
 		let entry = runs.get(id);
 		if (!entry) {
-			entry = { sequence: 0, lastWrite: 0 };
+			entry = { editsSinceChange: 0, unstartedBlocked: false, missingList: new Set() };
 			runs.set(id, entry);
 		}
 		return entry;
@@ -84,6 +79,12 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 	// survives `/reload`, compaction and branch navigation.
 	const commit = (id: string, state: TaskState): void => {
 		sessions.set(id, state);
+		const run = runs.get(id);
+		if (run) {
+			run.editsSinceChange = 0;
+			run.unstartedBlocked = false;
+			if (run.missingList !== "sent") run.missingList = new Set();
+		}
 		pi.appendEntry<TaskSnapshot>(STATE_ENTRY_TYPE, snapshotOf(state));
 		refresh(id);
 	};
@@ -144,6 +145,7 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 
 	pi.on("session_tree", async (_event, ctx) => {
 		const id = replay(ctx);
+		runs.delete(id);
 		if (ctx.hasUI) refresh(id);
 	});
 
@@ -158,36 +160,43 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 		if (ctx.hasUI) refresh(sessionId(ctx));
 	});
 
-	// ── Hard half: a list that exists must stay current ─────────────────────
-	// Creating a list is optional. Once one exists with open tasks, a file
-	// mutation after several calls without an update is blocked, so the list can
-	// never drift out of date while the work moves on.
-	pi.on("tool_call", async (event, ctx) => {
+	pi.on("tool_call", (event, ctx) => {
+		if (!isFileMutation(event.toolName)) return undefined;
 		const id = sessionId(ctx);
-		const run = tracking(id);
-		if (event.toolName === TOOL_NAME) {
-			const action = (event.input as { action?: unknown } | undefined)?.action;
-			if (typeof action === "string" && WRITE_ACTIONS.has(action)) run.lastWrite = run.sequence;
-			return undefined;
-		}
-		// Investigation is not drift: reads, searches and questions leave the clock
-		// alone, so a model that reads six files is not blocked on the first edit.
-		if (!countsAsProgress(event.toolName)) return undefined;
-		run.sequence += 1;
-
 		const state = get(id);
 		const c = counts(state);
-		const gate = {
-			toolName: event.toolName,
-			pending: c.pending,
-			inProgress: c.in_progress,
-			sequence: run.sequence,
-			lastWrite: run.lastWrite,
-			...(run.blockedAt === undefined ? {} : { blockedAt: run.blockedAt }),
+		if (c.pending === 0 || c.in_progress > 0) return undefined;
+		const run = tracking(id);
+		if (run.unstartedBlocked) return undefined;
+		run.unstartedBlocked = true;
+		return { block: true, reason: formatUnstartedBlock(state) };
+	});
+
+	pi.on("tool_result", (event, ctx) => {
+		if (event.isError || !isFileMutation(event.toolName)) return undefined;
+		const id = sessionId(ctx);
+		const c = counts(get(id));
+		if (c.total === 0) {
+			const path = event.input?.path;
+			if (event.parentToolCallId || typeof path !== "string" || path.length === 0) return undefined;
+			const run = tracking(id);
+			if (run.missingList instanceof Set) {
+				run.missingList.add(resolve(ctx.cwd, path));
+				if (run.missingList.size === MISSING_LIST_FILE_LIMIT) run.missingList = "due";
+			}
+			return undefined;
+		}
+		if (c.in_progress === 0) return undefined;
+		const run = tracking(id);
+		// Equality keeps this to one reminder until the list actually changes.
+		if (++run.editsSinceChange !== EDIT_REMINDER_LIMIT) return undefined;
+		return {
+			content: [...event.content, {
+				type: "text" as const,
+				text: `[todo] ${EDIT_REMINDER_LIMIT} edit/write calls finished since the last task change. Update the list if the task changed or is blocked; otherwise keep working without updating it.`,
+			}],
+			structuredContent: event.structuredContent,
 		};
-		if (!shouldBlockStaleUpdate(gate)) return undefined;
-		run.blockedAt = run.sequence;
-		return { block: true, reason: formatStaleBlock(state, gate) };
 	});
 
 	// ── Injection 1: turn-start digest ──────────────────────────────────────
@@ -197,8 +206,8 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (event.messageType !== "user") return undefined;
 		const id = sessionId(ctx);
-		// Each user prompt starts a fresh run: reset the staleness counters.
-		runs.set(id, { sequence: 0, lastWrite: 0 });
+		// Give the new request its own reminder and one-shot block.
+		runs.delete(id);
 		// A new prompt is a new unit of work. A finished list is dropped here, so a
 		// long session does not pile one request's rows onto the next; an unfinished
 		// one is kept whole, however many of its tasks are already done.
@@ -217,7 +226,7 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 		};
 	});
 
-	// ── Injection 2: refuse to settle with open tasks ────────────────────────
+	// ── Injection 2: check open tasks once before settling ───────────────────
 	pi.on("agent_before_settle", async (event, ctx) => {
 		const state = get(sessionId(ctx));
 		const decided = shouldInterceptSettle({
@@ -236,9 +245,25 @@ export default function piBetterTodo(pi: ExtensionAPI): void {
 		return { entries: [...event.entries, draft], continue: true };
 	});
 
-	// Swap the marker for the live list on the one request it triggered.
 	pi.on("context", async (event, ctx) => {
-		const expanded = expandReminderMarker(event.messages as MessageLike[], get(sessionId(ctx)));
-		return expanded ? { messages: expanded.messages as typeof event.messages } : undefined;
+		const id = sessionId(ctx);
+		const state = get(id);
+		const expanded = expandReminderMarker(event.messages as MessageLike[], state);
+		const messages = expanded ? expanded.messages as typeof event.messages : event.messages;
+		const run = runs.get(id);
+		// Deliver after a possible compaction, not in a tool result that it can summarize away.
+		if (run?.missingList === "due" && counts(state).total === 0) {
+			run.missingList = "sent";
+			return {
+				messages: [...messages, {
+					role: "custom" as const,
+					customType: MISSING_LIST_MESSAGE_TYPE,
+					content: `[todo] You modified at least ${MISSING_LIST_FILE_LIMIT} files in this request and have no todo list. If implementation or verification remains, create a short list for the remaining milestones and mark one in_progress before continuing. Do not recreate completed work or retry any edit.`,
+					display: false,
+					timestamp: Date.now(),
+				}],
+			};
+		}
+		return expanded ? { messages } : undefined;
 	});
 }

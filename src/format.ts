@@ -99,7 +99,7 @@ export function formatStateLine(state: TaskState): string | undefined {
  * multi-step probe tasks never considered the `todo` tool at all.
  */
 export const EMPTY_LIST_NUDGE =
-	"[todo] no open tasks — if this request needs 8+ tool calls, 3+ files, or 2+ deliverables, create a list before the first edit.";
+	"[todo] no open tasks — use a list for multi-stage implementation, work spanning requests, or deliverables easy to miss. Routine read-only investigation does not need a list.";
 
 /**
  * The wrap-up reminder. Short, imperative, and it names the ids so the model does
@@ -111,8 +111,8 @@ export function formatReminder(state: TaskState): string {
 		`Todo check: ${open.length} task${open.length === 1 ? " is" : "s are"} still open, so this run is not finished.`,
 		"Open tasks:",
 		...open.map(taskLine),
-		"Do not tell the user the work is done. Continue working on them now, and update each by id as you go.",
-		"For anything you genuinely cannot finish in this run: leave it pending or in_progress and say why. Mark a task completed only when it truly is, and delete it only when it is out of scope.",
+		"Continue tasks you are authorized and able to advance. Do not claim unfinished work is done.",
+		"If you cannot proceed, explain the blocker and leave the affected tasks open. You can end the run without marking them completed.",
 		"Use todo update with the ids above. Do not create duplicate tasks for them.",
 	];
 	return lines.join("\n");

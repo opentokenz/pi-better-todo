@@ -1,7 +1,7 @@
 /**
  * The injection layer — the reason this extension exists.
  *
- * Two independent nudges, both driven by the live task state:
+ * Turn-start and wrap-up nudges are driven by the live task state:
  *
  * 1. **Turn start** (`before_agent_start`): one compact line telling the model how
  *    many tasks are open and which one is in progress. Cheap, and it survives the
@@ -18,31 +18,12 @@ import { formatReminder } from "./format.ts";
 import { hasOpenTasks, openTasks } from "./state.ts";
 import { REMINDER_MESSAGE_TYPE, type TaskState } from "./types.ts";
 
-/**
- * Progress calls allowed to pass without a `todo` write while tasks are open,
- * before the next file mutation is blocked. Only calls that can move the work
- * forward are counted — see {@link PROGRESS_TOOLS}. Reading five files is
- * investigation, not drift, and blocking on it fires in every multi-file task.
- */
-export const STALE_PROGRESS_LIMIT = 8;
+export const EDIT_REMINDER_LIMIT = 8;
 
-/**
- * Only explicit file mutation calls age the list. Shell commands may inspect,
- * test or modify files; counting them all causes false blocks, and parsing
- * arbitrary shell scripts cannot reliably distinguish those cases.
- */
-export const PROGRESS_TOOLS: readonly string[] = ["edit", "write"];
-
-export function countsAsProgress(toolName: string): boolean {
-	return PROGRESS_TOOLS.includes(toolName);
+/** Shell commands may inspect, test, or edit; only count explicit mutations. */
+export function isFileMutation(toolName: string): boolean {
+	return toolName === "edit" || toolName === "write";
 }
-
-/**
- * Tools that change deliverables. Blocking one of these is how "a list must stay
- * current" is enforced. `bash` is deliberately excluded: test runs and greps are
- * not progress on a task, and blocking them would interrupt real work.
- */
-export const MUTATING_TOOLS: readonly string[] = ["edit", "write"];
 
 export interface MessageLike {
 	role?: unknown;
@@ -108,63 +89,13 @@ export function openTaskIds(state: TaskState): number[] {
 	return openTasks(state).map((task) => task.id);
 }
 
-export interface StaleGateInput {
-	/** Tool the model is about to run. */
-	toolName: string;
-	/** Open tasks by status, from the current list. */
-	pending: number;
-	inProgress: number;
-	/** Progress calls in this run, this one included. */
-	sequence: number;
-	/** Sequence of the last `todo` write in this run. `0` means none yet this run. */
-	lastWrite: number;
-	/** Sequence at which the previous block fired, if any. */
-	blockedAt?: number;
-}
-
-/**
- * Whether to stop a file mutation because the list does not describe the work.
- *
- * Two triggers, both meaning "the list is stale":
- * 1. **Unstarted work** — tasks are pending while nothing is in progress, yet the
- *    model is already editing files. This is the common shape: a list is created
- *    and then never touched while the real work happens.
- * 2. **Drift** — nothing has been written to the list for
- *    {@link STALE_PROGRESS_LIMIT} progress calls.
- *
- * One block per window keeps a model that insists on retrying from looping.
- */
-export function shouldBlockStaleUpdate(input: StaleGateInput): boolean {
-	if (!MUTATING_TOOLS.includes(input.toolName)) return false;
-	if (input.pending === 0 && input.inProgress === 0) return false;
-	if (input.blockedAt !== undefined && input.sequence - input.blockedAt < STALE_PROGRESS_LIMIT) {
-		return false;
-	}
-	if (isUnstarted(input)) return true;
-	return input.sequence - input.lastWrite >= STALE_PROGRESS_LIMIT;
-}
-
-/** True when the list exists but no task has been started. */
-export function isUnstarted(counts: Pick<StaleGateInput, "pending" | "inProgress">): boolean {
-	return counts.inProgress === 0 && counts.pending > 0;
-}
-
-/** What the model reads when its file mutation is blocked. */
-export function formatStaleBlock(
-	state: TaskState,
-	input: Pick<StaleGateInput, "pending" | "inProgress" | "sequence" | "lastWrite">,
-): string {
+/** What the model reads when editing before any open task has been started. */
+export function formatUnstartedBlock(state: TaskState): string {
 	const open = openTasks(state);
-	const active = open.find((task) => task.status === "in_progress");
-	const head = isUnstarted(input)
-		? `Blocked: ${input.pending} task${input.pending === 1 ? " is" : "s are"} pending and none is in progress, yet you are already editing files. The list does not describe the work.`
-		: `Blocked: ${input.sequence - input.lastWrite} edit/write calls since the todo list was last updated, so it no longer matches the work.`;
-	const lines = [
-		head,
-		active ? `In progress: #${active.id} ${active.activeForm ?? active.subject}` : "In progress: nothing",
+	return [
+		`Blocked: ${open.length} task${open.length === 1 ? " is" : "s are"} pending and none is in progress.`,
 		"Open tasks:",
-		...open.map((task) => `- #${task.id} [${task.status}] ${task.activeForm ?? task.subject}`),
-		"Call `todo` with action update to reflect the current task (refresh the existing in_progress task if it is still correct), then retry this call.",
-	];
-	return lines.join("\n");
+		...open.map((task) => `- #${task.id} ${task.activeForm ?? task.subject}`),
+		"Mark the task you are starting in_progress with `todo` update, then retry the edit.",
+	].join("\n");
 }

@@ -4,12 +4,10 @@ import { test } from "node:test";
 import { formatReminder, formatStateLine, formatMutationResult } from "../src/format.ts";
 import {
 	expandReminderMarker,
-	formatStaleBlock,
+	formatUnstartedBlock,
+	isFileMutation,
 	isReminderMessage,
-	isUnstarted,
 	remindedSinceLastPrompt,
-	countsAsProgress,
-	shouldBlockStaleUpdate,
 	shouldInterceptSettle,
 } from "../src/reminders.ts";
 import { applyMutation, emptyState } from "../src/state.ts";
@@ -86,7 +84,8 @@ test("reminder lists every open id and forbids claiming completion", () => {
 	const text = formatReminder(build());
 	assert.match(text, /#1/);
 	assert.match(text, /#2/);
-	assert.match(text, /Do not tell the user the work is done/);
+	assert.match(text, /Do not claim unfinished work is done/);
+	assert.match(text, /explain the blocker and leave the affected tasks open/);
 	assert.match(text, /Do not create duplicate tasks/);
 });
 
@@ -99,60 +98,18 @@ test("tool result reports the transition and what is left", () => {
 	assert.match(text, /#2/);
 });
 
-// ── Stale-list gate: a list that exists must stay current ──────────────────
-
-const gate = (over: Partial<Parameters<typeof shouldBlockStaleUpdate>[0]> = {}) => ({
-	toolName: "edit",
-	pending: 0,
-	inProgress: 1,
-	sequence: 10,
-	lastWrite: 9,
-	...over,
-});
-
-test("an unstarted list blocks the very first file mutation", () => {
-	// Three tasks pending, nothing started: the common "created then abandoned" shape.
-	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 4, lastWrite: 3 })), true);
-	assert.equal(isUnstarted({ pending: 3, inProgress: 0 }), true);
-});
-
-test("a started list only blocks after sustained drift", () => {
-	assert.equal(shouldBlockStaleUpdate(gate({ inProgress: 1, sequence: 16, lastWrite: 9 })), false, "7 progress calls: fresh");
-	assert.equal(shouldBlockStaleUpdate(gate({ inProgress: 1, sequence: 17, lastWrite: 9 })), true, "8 progress calls: stale");
-});
-
-test("only workspace changes advance the staleness clock", () => {
-	// Investigation must not age the list, or every multi-file task is blocked
-	// right after the model finishes reading.
+test("only explicit file edits and writes count as file mutations", () => {
 	for (const toolName of ["read", "grep", "find", "ls", "todo", "web_search", "ask_user_question", "bash"]) {
-		assert.equal(countsAsProgress(toolName), false, toolName);
+		assert.equal(isFileMutation(toolName), false, toolName);
 	}
-	for (const toolName of ["edit", "write"]) {
-		assert.equal(countsAsProgress(toolName), true, toolName);
-	}
-});
-
-test("reads, bash, and a finished list are never blocked", () => {
-	for (const toolName of ["read", "grep", "bash", "ls", "todo"]) {
-		assert.equal(shouldBlockStaleUpdate(gate({ toolName, pending: 3, inProgress: 0 })), false, toolName);
-	}
-	assert.equal(shouldBlockStaleUpdate(gate({ pending: 0, inProgress: 0 })), false);
-	assert.equal(shouldBlockStaleUpdate(gate({ pending: 0, inProgress: 0, sequence: 99 })), false);
-});
-
-test("one block per stale window keeps a retry loop from deadlocking", () => {
-	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 5, blockedAt: 4 })), false, "immediate retry passes");
-	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 11, blockedAt: 4 })), false);
-	assert.equal(shouldBlockStaleUpdate(gate({ pending: 3, inProgress: 0, sequence: 12, blockedAt: 4 })), true, "new window blocks");
+	assert.equal(isFileMutation("edit"), true);
+	assert.equal(isFileMutation("write"), true);
 });
 
 test("the block message says which task to start", () => {
-	const unstarted = formatStaleBlock(build(), { pending: 1, inProgress: 0, sequence: 4, lastWrite: 3 });
-	assert.match(unstarted, /1 task is pending and none is in progress/);
-	assert.match(unstarted, /#1/);
-	assert.match(unstarted, /retry this call/);
-
-	const drift = formatStaleBlock(build(), { pending: 1, inProgress: 1, sequence: 15, lastWrite: 9 });
-	assert.match(drift, /6 edit\/write calls since the todo list was last updated/);
-	assert.match(drift, /In progress: #2 writing tests/);
+	const state = applyMutation(emptyState(), { action: "create", subject: "write tests" }).state;
+	const message = formatUnstartedBlock(state);
+	assert.match(message, /1 task is pending and none is in progress/);
+	assert.match(message, /#1 write tests/);
+	assert.match(message, /retry the edit/);
 });

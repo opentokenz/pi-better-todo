@@ -72,6 +72,7 @@ function fakeHost(): FakeHost {
 
 function fakeCtx(sessionId: string, branch: unknown[] = []) {
 	return {
+		cwd: process.cwd(),
 		hasUI: false,
 		sessionManager: {
 			getSessionId: () => sessionId,
@@ -104,8 +105,8 @@ test("registers one tool, one command, and every hook the design needs", () => {
 	// The guidance is the actual fix for "the model never creates todos".
 	const guidelines: string[] = tool.promptGuidelines;
 	assert.ok(guidelines.length >= 5);
-	assert.match(guidelines.join("\n"), /8 or more tool calls/);
-	assert.match(guidelines.join("\n"), /When in doubt, create it/);
+	assert.match(guidelines.join("\n"), /read-only investigation/i);
+	assert.doesNotMatch(guidelines.join("\n"), /8 or more tool calls|before telling the user/i);
 });
 
 test("tool schema accepts a realistic call and rejects a bad action", () => {
@@ -179,6 +180,7 @@ test("full turn: create persists a snapshot, turn start injects, settle intercep
 	)) as { messages: { content: string }[] };
 	assert.match(expanded.messages.at(-1)?.content ?? "", /#1/);
 	assert.match(expanded.messages.at(-1)?.content ?? "", /not finished/);
+	assert.match(expanded.messages.at(-1)?.content ?? "", /explain the blocker.*leave.*open/s);
 
 	// 5. A second settle in the same prompt is not blocked again.
 	const second = await host.emit(
@@ -192,7 +194,7 @@ test("full turn: create persists a snapshot, turn start injects, settle intercep
 				contextMessages: [
 					{ role: "user", content: "do it" },
 					{ role: "custom", customType: REMINDER_MESSAGE_TYPE, content: REMINDER_MARKER },
-					{ role: "assistant", content: "done" },
+					{ role: "assistant", content: "Blocked: waiting for the missing input." },
 				],
 			},
 		},
@@ -402,7 +404,7 @@ test("a pending-only list blocks the first file mutation until a task is started
 	assert.equal(await call("edit", { path: "src/a.ts" }), undefined);
 });
 
-test("reads, searches and shell commands do not age the list; edits do", async () => {
+test("edits keep running and only a real todo state change re-arms the drift reminder", async () => {
 	const host = fakeHost();
 	piBetterTodo(host.pi);
 	const ctx = fakeCtx("session-8");
@@ -420,22 +422,29 @@ test("reads, searches and shell commands do not age the list; edits do", async (
 	await todo({ action: "create", subject: "two" });
 	await todo({ action: "update", id: 1, status: "in_progress" });
 
-	// Twenty investigation calls are not progress, so the window stays closed.
-	for (let index = 0; index < 20; index += 1) assert.equal(await call("read"), undefined);
-	assert.equal(await call("grep"), undefined);
+	const result = async (toolName: string, isError = false) => {
+		assert.equal(await call(toolName), undefined, `${toolName} should execute`);
+		return host.emit("tool_result", { toolName, isError, content: [{ type: "text", text: "original" }] }, ctx) as
+			Promise<{ content: { text: string }[] } | undefined>;
+	};
+	for (let index = 0; index < 20; index += 1) assert.equal(await result("read"), undefined);
+	assert.equal(await result("bash"), undefined);
+	assert.equal(await result("edit", true), undefined);
 
-	for (let index = 1; index <= 7; index += 1) {
-		assert.equal(await call("edit", { path: "src/a.ts" }), undefined, `edit ${index} is inside the window`);
+	for (let index = 1; index <= 12; index += 1) {
+		if (index === 7 || index === 10) {
+			await todo({ action: "list" });
+			await todo({ action: "update", id: 1, status: "in_progress" });
+		}
+		const output = await result("edit");
+		if (index === 8) {
+			assert.equal(output?.content[0]?.text, "original");
+			assert.match(output?.content[1]?.text ?? "", /8 edit\/write.*if the task changed or is blocked/i);
+		} else assert.equal(output, undefined, `edit ${index} should not prompt`);
 	}
-	const blocked = (await call("edit", { path: "src/a.ts" })) as { block?: boolean; reason?: string };
-	assert.equal(blocked?.block, true, "the 8th edit with an untouched list is blocked");
-	assert.match(blocked.reason ?? "", /8 edit\/write calls/);
-
-	// Retrying inside the next window passes, so an insisting model cannot deadlock.
-	assert.equal(await call("edit", { path: "src/a.ts" }), undefined);
-	// A write re-arms the window from zero.
 	await todo({ action: "update", id: 2, status: "in_progress" });
-	assert.equal(await call("edit", { path: "src/a.ts" }), undefined);
+	for (let index = 1; index <= 7; index += 1) assert.equal(await result("write"), undefined);
+	assert.match((await result("write"))?.content[1]?.text ?? "", /8 edit\/write/);
 });
 
 test("17 shell investigations do not block a subsequent edit or write", async () => {
@@ -461,8 +470,65 @@ test("17 shell investigations do not block a subsequent edit or write", async ()
 		assert.equal(await call("edit", { path: "src/a.ts" }), undefined);
 		assert.equal(await call("bash", { command: "npm test" }), undefined);
 	}
-	const blocked = (await call("write", { path: "src/b.ts" })) as { block?: boolean };
-	assert.equal(blocked?.block, true, "the eighth explicit mutation still triggers the gate");
+	assert.equal(await call("write", { path: "src/b.ts" }), undefined);
+});
+
+test("three distinct successful edits without a list prompt once, across compaction and list churn", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("missing-list", host.entries);
+	const start = () => host.emit("before_agent_start", { messageType: "user" }, ctx);
+	const messages = [{ role: "compactionSummary", summary: "work so far" }];
+	const nextContext = () => host.emit("context", { messages }, ctx) as
+		Promise<{ messages: { content?: string }[] } | undefined>;
+	const change = async (path: string, toolName = "edit", isError = false, parentToolCallId?: string) => {
+		const input = { path };
+		assert.equal(await host.emit("tool_call", { toolName, input }, ctx), undefined);
+		assert.equal(await host.emit("tool_result", { toolName, input, isError, content: [], parentToolCallId }, ctx), undefined);
+	};
+	await start();
+	for (let index = 0; index < 18; index++) await change(`doc-${index}`, "read");
+	await change("a.ts");
+	await change("./a.ts", "write");
+	await change("failed.ts", "edit", true);
+	await change("nested.ts", "edit", false, "parent");
+	await change("b.ts");
+	assert.equal(await nextContext(), undefined);
+	await host.emit("session_compact", {}, ctx);
+	await change("c.ts", "write");
+	await host.emit("session_compact", {}, ctx);
+	const patch = await nextContext();
+	assert.equal(patch?.messages[0], messages[0]);
+	assert.match(patch?.messages[1]?.content ?? "", /3 files.*no todo list.*remaining.*in_progress/i);
+	assert.equal(await nextContext(), undefined);
+	await host.tools[0].execute("c1", { action: "create", subject: "remaining" }, undefined, undefined, ctx);
+	await host.tools[0].execute("c2", { action: "clear" }, undefined, undefined, ctx);
+	for (let index = 0; index < 6; index++) await change(`extra-${index}.ts`);
+	assert.equal(await nextContext(), undefined);
+
+	await start();
+	await change("a.ts");
+	await change("b.ts");
+	await change("c.ts");
+	assert.match((await nextContext())?.messages[1]?.content ?? "", /no todo list/i);
+});
+
+test("a finished list suppresses the missing-list reminder until the next request", async () => {
+	const host = fakeHost();
+	piBetterTodo(host.pi);
+	const ctx = fakeCtx("finished-list", host.entries);
+	const start = () => host.emit("before_agent_start", { messageType: "user" }, ctx);
+	const todo = (input: Record<string, unknown>) => host.tools[0].execute("c", input, undefined, undefined, ctx);
+	await start();
+	await todo({ action: "create", subject: "planned work" });
+	await todo({ action: "update", id: 1, status: "in_progress" });
+	await todo({ action: "update", id: 1, status: "completed" });
+	for (let i = 0; i < 4; i++) {
+		assert.equal(await host.emit("tool_result", {
+			toolName: "write", input: { path: `planned-${i}.ts` }, isError: false, content: [],
+		}, ctx), undefined);
+	}
+	assert.equal(await host.emit("context", { messages: [] }, ctx), undefined);
 });
 
 test("a list with nothing open never blocks", async () => {

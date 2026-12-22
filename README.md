@@ -1,7 +1,7 @@
 # pi-better-todo
 
-A `todo` extension for [Pi](https://pi.dev) that **feeds its state back to the model** and **refuses to let a run
-finish while tasks are open**.
+A `todo` extension for [Pi](https://pi.dev) that **feeds its state back to the model** and **checks for open
+work once before normal settlement**.
 
 Built because the existing todo extensions are purely passive: they inject the guidance once into the system
 prompt and never mention the list again. The model therefore creates a list only when it happens to remember,
@@ -34,7 +34,7 @@ tasks it reports the state; with nothing open it repeats the create-criterion wh
 
 ```
 [todo] 2 open (1 pending, 1 in_progress), 0/2 done · in progress: #2 writing tests
-[todo] no open tasks — if this request needs 8+ tool calls, 3+ files, or 2+ deliverables, create a list before the first edit.
+[todo] no open tasks — use a list for multi-stage implementation, work spanning requests, or deliverables easy to miss. Routine read-only investigation does not need a list.
 ```
 
 It is stored with `display: false`, so it never clutters the transcript. Runs started by a custom message (rather than
@@ -49,30 +49,22 @@ Todo check: 2 tasks are still open, so this run is not finished.
 Open tasks:
 ◐ #2 [in_progress] writing tests
 ○ #1 [pending] read docs
-Do not tell the user the work is done. ...
+Continue tasks you are authorized and able to advance. Do not claim unfinished work is done.
 ```
 
-Fires **at most once per user prompt**, is skipped for `aborted` and `error` runs, and cannot loop.
+Fires **at most once per user prompt** and is skipped for `aborted` and `error` runs. If work is blocked, the model
+can explain why and end the run with tasks still open; it does not need to call `todo list` or close them just to finish.
 
-**3. Guidelines written as observable thresholds.** Instead of "3+ steps", the model is told: create a list before
-the first `bash`/`read`/`edit` when the request will likely need 8+ tool calls, touches 3+ files, or has 2+
-deliverables — and that "when in doubt, create it".
+**3. Use a list where it helps.** Track multi-stage implementation, work spanning requests, or deliverables that
+are easy to miss. Routine read-only investigation does not need a list, regardless of tool or file count.
 
-**4. A list that exists must stay current.** Creating a list is optional; a stale list is not allowed. The
-`tool_call` hook blocks an `edit` or `write` when:
-
-- tasks are pending and **none is in progress** — the "created then abandoned" shape, caught on the very first
-  file mutation; or
-- 8 **explicit mutation calls** (`edit`, `write`) have gone by without a write to the list.
-
-Reads, searches, web lookups and Bash calls neither age the list nor get blocked. Shell investigations and tests
-were causing false stale blocks; arbitrary shell scripts are not classified by guessed side effects. The model
-must still keep the todo list accurate during shell-driven work. A retry inside the same
-window passes through, so a model that disagrees cannot deadlock a run.
-
-Measured on a probe that creates three tasks and is then told never to update them: the first `edit` was blocked
-with `Blocked: 3 tasks are pending and none is in progress`, the model marked one `in_progress`, and the run
-finished with all three closed.
+**4. A one-shot start check and non-blocking reminders.** If tasks are pending and none is in progress, the first
+`edit` or `write` is blocked; a retry is allowed so this cannot deadlock. With a task in progress, the eighth
+successful `edit`/`write` without a list change gets one reminder in its result, and still executes. `todo list` and
+no-op updates do not reset this counter. If there is no list and three distinct files are successfully changed by
+explicit top-level edits or writes, the next model request gets one reminder to list only the remaining work.
+It survives compaction within the request, does not repeat, and does not block an edit. Reads, searches and Bash
+calls are not counted or blocked.
 
 **5. A list that stays bounded.** Completed tasks are kept only while the list is unfinished — that is what makes
 "how much of this request is done" readable. The moment the whole list is finished, the next starting point drops
